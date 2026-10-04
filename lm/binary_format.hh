@@ -56,9 +56,10 @@ class BinaryFormat {
     // Actually load the binary file and return a pointer to the beginning of the search area.
     void *LoadBinary(std::size_t size);
 
+    // Position in file_, so it includes file_offset_.
     uint64_t VocabStringReadingOffset() const {
       assert(vocab_string_offset_ != kInvalidOffset);
-      return vocab_string_offset_;
+      return file_offset_ + vocab_string_offset_;
     }
 
     // Writing a binary file or initializing in RAM from ARPA:
@@ -78,6 +79,8 @@ class BinaryFormat {
     const Config::WriteMethod write_method_;
     const char *write_mmap_;
     util::LoadMethod load_method_;
+    // Where the binary file starts inside file_ and how long it is (0: to the end).
+    const uint64_t file_offset_, file_length_;
 
     // File behind memory, if any.
     util::scoped_fd file_;
@@ -99,7 +102,8 @@ class BinaryFormat {
     static const uint64_t kInvalidOffset = (uint64_t)-1;
 };
 
-bool IsBinaryFormat(int fd);
+// The binary file may start at offset inside fd and be length long (0: to the end).
+bool IsBinaryFormat(int fd, uint64_t offset = 0, uint64_t length = 0);
 
 } // namespace ngram
 } // namespace lm

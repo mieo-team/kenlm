@@ -114,6 +114,12 @@ struct Config {
   // See util/mmap.hh for details of MapMethod.
   util::LoadMethod load_method;
 
+  // The binary file is the byte range [file_offset, file_offset + file_length)
+  // of the named file, e.g. an uncompressed entry inside an Android APK.
+  // file_length 0 means up to the end of the file.  Reading only.
+  uint64_t file_offset;
+  uint64_t file_length;
+
 
   // Set defaults.
   Config();

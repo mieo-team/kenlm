@@ -62,9 +62,13 @@ uint8_t ArrayBhiksha::InlineBits(uint64_t max_offset, uint64_t max_next, const C
 
 namespace {
 
-void *AlignTo8(void *from) {
+// Binary files are written as if their first byte were 8-byte aligned.  Read
+// from config.file_offset inside a larger file, the first byte lands at an
+// address congruent to file_offset modulo 8 (mappings start on a page), so
+// align relative to that rather than to the absolute address.
+void *AlignTo8(void *from, uint64_t bias) {
   uint8_t *val = reinterpret_cast<uint8_t*>(from);
-  std::size_t remainder = reinterpret_cast<std::size_t>(val) & 7;
+  std::size_t remainder = (reinterpret_cast<std::size_t>(val) - bias) & 7;
   if (!remainder) return val;
   return val + 8 - remainder;
 }
@@ -73,9 +77,9 @@ void *AlignTo8(void *from) {
 
 ArrayBhiksha::ArrayBhiksha(void *base, uint64_t max_offset, uint64_t max_next, const Config &config)
   : next_inline_(util::BitsMask::ByBits(InlineBits(max_offset, max_next, config))),
-    offset_begin_(reinterpret_cast<const uint64_t*>(AlignTo8(base)) + 1 /* 8-byte header */),
+    offset_begin_(reinterpret_cast<const uint64_t*>(AlignTo8(base, config.file_offset)) + 1 /* 8-byte header */),
     offset_end_(offset_begin_ + ArrayCount(max_offset, max_next, config)),
-    write_to_(reinterpret_cast<uint64_t*>(AlignTo8(base)) + 1 /* 8-byte header */ + 1 /* first entry is 0 */),
+    write_to_(reinterpret_cast<uint64_t*>(AlignTo8(base, config.file_offset)) + 1 /* 8-byte header */ + 1 /* first entry is 0 */),
     original_base_(base) {}
 
 void ArrayBhiksha::FinishedLoading(const Config &config) {

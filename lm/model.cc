@@ -58,7 +58,7 @@ void CheckCounts(const std::vector<uint64_t> &counts) {
 
 template <class Search, class VocabularyT> GenericModel<Search, VocabularyT>::GenericModel(const char *file, const Config &init_config) : backing_(init_config) {
   util::scoped_fd fd(util::OpenReadOrThrow(file));
-  if (IsBinaryFormat(fd.get())) {
+  if (IsBinaryFormat(fd.get(), init_config.file_offset, init_config.file_length)) {
     Parameters parameters;
     int fd_shallow = fd.release();
     backing_.InitializeBinary(fd_shallow, kModelType, kVersion, parameters);
@@ -68,10 +68,13 @@ template <class Search, class VocabularyT> GenericModel<Search, VocabularyT>::Ge
     new_config.probing_multiplier = parameters.fixed.probing_multiplier;
     Search::UpdateConfigFromBinary(backing_, parameters.counts, VocabularyT::Size(parameters.counts[0], new_config), new_config);
     UTIL_THROW_IF(new_config.enumerate_vocab && !parameters.fixed.has_vocabulary, FormatLoadException, "The decoder requested all the vocabulary strings, but this binary file does not have them.  You may need to rebuild the binary file with an updated version of build_binary.");
+    // Listing the words reads to the end of the containing file, past the model.
+    UTIL_THROW_IF(new_config.enumerate_vocab && (init_config.file_offset || init_config.file_length), FormatLoadException, "Listing the vocabulary is not supported for a binary file inside another file.");
 
     SetupMemory(backing_.LoadBinary(Size(parameters.counts, new_config)), parameters.counts, new_config);
     vocab_.LoadedBinary(parameters.fixed.has_vocabulary, fd_shallow, new_config.enumerate_vocab, backing_.VocabStringReadingOffset());
   } else {
+    UTIL_THROW_IF(init_config.file_offset || init_config.file_length, FormatLoadException, "Only a binary file can be read from inside another file, and " << file << " has none at offset " << init_config.file_offset);
     ComplainAboutARPA(init_config, kModelType);
     InitializeFromARPA(fd.release(), file, init_config);
   }

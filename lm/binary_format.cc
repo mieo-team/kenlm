@@ -82,13 +82,13 @@ void WriteHeader(void *to, const Parameters &params) {
 
 } // namespace
 
-bool IsBinaryFormat(int fd) {
-  const uint64_t size = util::SizeFile(fd);
+bool IsBinaryFormat(int fd, uint64_t offset, uint64_t length) {
+  const uint64_t size = length ? length : util::SizeFile(fd);
   if (size == util::kBadSize || (size <= static_cast<uint64_t>(sizeof(Sanity)))) return false;
-  // Try reading the header.
-  util::scoped_memory memory;
+  // Try reading the header.  Read rather than map: offset need not be page aligned.
+  util::scoped_malloc memory(util::MallocOrThrow(sizeof(Sanity)));
   try {
-    util::MapRead(util::LAZY, fd, 0, sizeof(Sanity), memory);
+    util::ErsatzPRead(fd, memory.get(), sizeof(Sanity), offset);
   } catch (const util::Exception &e) {
     return false;
   }
@@ -114,8 +114,8 @@ bool IsBinaryFormat(int fd) {
   return false;
 }
 
-void ReadHeader(int fd, Parameters &out) {
-  util::SeekOrThrow(fd, sizeof(Sanity));
+void ReadHeader(int fd, Parameters &out, uint64_t offset = 0) {
+  util::SeekOrThrow(fd, offset + sizeof(Sanity));
   util::ReadOrThrow(fd, &out.fixed, sizeof(out.fixed));
   if (out.fixed.probing_multiplier < 1.0)
     UTIL_THROW(FormatLoadException, "Binary format claims to have a probing multiplier of " << out.fixed.probing_multiplier << " which is < 1.0.");
@@ -137,32 +137,36 @@ const std::size_t kInvalidSize = static_cast<std::size_t>(-1);
 
 BinaryFormat::BinaryFormat(const Config &config)
   : write_method_(config.write_method), write_mmap_(config.write_mmap), load_method_(config.load_method),
+    file_offset_(config.file_offset), file_length_(config.file_length),
     header_size_(kInvalidSize), vocab_size_(kInvalidSize), vocab_string_offset_(kInvalidOffset) {}
 
 void BinaryFormat::InitializeBinary(int fd, ModelType model_type, unsigned int search_version, Parameters &params) {
   file_.reset(fd);
   write_mmap_ = NULL; // Ignore write requests; this is already in binary format.
-  ReadHeader(fd, params);
+  ReadHeader(fd, params, file_offset_);
   MatchCheck(model_type, search_version, params);
   header_size_ = TotalHeaderSize(params.counts.size());
 }
 
 void BinaryFormat::ReadForConfig(void *to, std::size_t amount, uint64_t offset_excluding_header) const {
   assert(header_size_ != kInvalidSize);
-  util::ErsatzPRead(file_.get(), to, amount, offset_excluding_header + header_size_);
+  util::ErsatzPRead(file_.get(), to, amount, file_offset_ + offset_excluding_header + header_size_);
 }
 
 void *BinaryFormat::LoadBinary(std::size_t size) {
   assert(header_size_ != kInvalidSize);
-  const uint64_t file_size = util::SizeFile(file_.get());
+  const uint64_t file_size = file_length_ ? file_length_ : util::SizeFile(file_.get());
   // The header is smaller than a page, so we have to map the whole header as well.
   uint64_t total_map = static_cast<uint64_t>(header_size_) + static_cast<uint64_t>(size);
   UTIL_THROW_IF(file_size != util::kBadSize && file_size < total_map, FormatLoadException, "Binary file has size " << file_size << " but the headers say it should be at least " << total_map);
 
-  util::MapRead(load_method_, file_.get(), 0, util::CheckOverflow(total_map), mapping_);
+  // mmap needs a page aligned offset: start at the page holding file_offset_ and skip the rest.
+  const uint64_t start = file_offset_ / util::SizePage() * util::SizePage();
+  const uint64_t skip = file_offset_ - start;
+  util::MapRead(load_method_, file_.get(), start, util::CheckOverflow(skip + total_map), mapping_);
 
   vocab_string_offset_ = total_map;
-  return reinterpret_cast<uint8_t*>(mapping_.get()) + header_size_;
+  return reinterpret_cast<uint8_t*>(mapping_.get()) + skip + header_size_;
 }
 
 void *BinaryFormat::SetupJustVocab(std::size_t memory_size, uint8_t order) {
