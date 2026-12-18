@@ -38,3 +38,23 @@
      --handover-dir <zc-deps-build>/stage0_eval/handover \
      --stage1-dir <zc-deps-build>/stage1_lm
    ```
+3. **Stage 1-A v2 精准复训（修复冷启动双字词塌缩 + 精简词表释放 2-gram 预算）**：
+   - 构建受控高质词表 `allowed_vocab_v2.txt` 与防塌缩口语先验 `lex1_v2.tsv`（复用已清洗语料，零联网）：
+     ```bash
+     python scripts/stage1_lm/build_vocab_v2.py \
+       --harmony-tools <harmony>/tools \
+       --harmony-libime-data <harmony>/data/libime \
+       --spoken-sources <zc-deps>/spoken-sources \
+       --handover-dir <zc-deps-build>/stage0_eval/handover \
+       --review-tsv <zc-deps-build>/stage1_lm/mined_new_words_review.tsv \
+       --out-dir <zc-deps-build>/stage1_lm/work_v2
+     ```
+   - 在 Linux / WSL2 执行两遍防塌缩分词、放宽 2-gram 自适应前沿搜索与三项出包硬自检（产出 `route_b_v2/`）：
+     ```bash
+     python3 scripts/stage1_lm/train_route_b_v2.py \
+       --kenlm-repo . \
+       --ktools-dir <language-model-kenlm> \
+       --handover-dir <zc-deps-build>/stage0_eval/handover \
+       --stage1-dir <zc-deps-build>/stage1_lm \
+       --threads 16 --sort-mem 2800M
+     ```
