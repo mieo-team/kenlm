@@ -58,3 +58,12 @@
        --stage1-dir <zc-deps-build>/stage1_lm \
        --threads 16 --sort-mem 2800M
      ```
+4. **Stage 1-A v3 最终版冲刺（`q8b4` 量化释放 4.4MB 容量 + `web_v3` 领域净化与句首代词修正 + 双路线同场择优）**：
+   - 直接复用 `work_v2/{allowed_vocab_v2.txt, lex2_v2.tsv, tuning_v2.seg}` 与 `work/{web.clean.txt, chat.clean.txt}`，构建 `web_v3.clean.txt`，以 `-a 22 -q 8 -b 4 trie`（`q8b4`，不加 `-s`）同场评测 `route_b_v3`（`K ∈ {24, 30}`）与 `route_a_v3`（`interpolate`），通过四项出包硬自检后按最低困惑度落盘 `route_v3/`：
+     ```bash
+     python3 scripts/stage1_lm/train_route_v3.py \
+       --kenlm-repo . \
+       --ktools-dir <language-model-kenlm> \
+       --stage1-dir <zc-deps-build>/stage1_lm \
+       --threads 16 --lmplz-sort-mem 3000M --trie-sort-mem 4G
+     ```
