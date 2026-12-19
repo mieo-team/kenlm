@@ -504,7 +504,79 @@ def audit_v3_lm_and_arpa(
     }
 
 
+SEG_READY_FILENAME = ".seg_ready.json"
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def write_seg_ready_marker(
+    ext4_dir: Path,
+    *,
+    unstick_enabled: bool,
+    split_list_sha256: str | None,
+    phrase_ratio: float,
+    rest_ratio: float,
+    vocab_v2_sha256: str,
+    lex2_v2_sha256: str,
+) -> Path:
+    marker_path = ext4_dir / SEG_READY_FILENAME
+    tmp_path = ext4_dir / (SEG_READY_FILENAME + ".tmp")
+    payload = {
+        "ready": True,
+        "unstick_enabled": unstick_enabled,
+        "split_list_sha256": split_list_sha256,
+        "phrase_ratio": phrase_ratio,
+        "rest_ratio": rest_ratio,
+        "vocab_v2_sha256": vocab_v2_sha256,
+        "lex2_v2_sha256": lex2_v2_sha256,
+    }
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, marker_path)
+    return marker_path
+
+
+def can_reuse_ext4_segments(
+    ext4_dir: Path,
+    *,
+    unstick_enabled: bool,
+    split_list_sha256: str | None,
+    phrase_ratio: float,
+    rest_ratio: float,
+    vocab_v2_sha256: str,
+    lex2_v2_sha256: str,
+) -> tuple[bool, str]:
+    """核验 ext4 分词与原地拆词是否完整就绪且配置/名单 SHA-256 完全一致，防止中断残片二次拆词。"""
+    if not ((ext4_dir / "web_v3_invoc.seg").is_file() and (ext4_dir / "chat_v3_invoc.seg").is_file()):
+        return False, "missing_seg_files"
+    marker_path = ext4_dir / SEG_READY_FILENAME
+    if not marker_path.is_file():
+        return False, "missing_seg_ready_marker"
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, "corrupt_seg_ready_marker"
+    if not isinstance(data, dict) or data.get("ready") is not True:
+        return False, "not_ready_in_marker"
+    expected = {
+        "unstick_enabled": unstick_enabled,
+        "split_list_sha256": split_list_sha256,
+        "phrase_ratio": phrase_ratio,
+        "rest_ratio": rest_ratio,
+        "vocab_v2_sha256": vocab_v2_sha256,
+        "lex2_v2_sha256": lex2_v2_sha256,
+    }
+    for key, exp_val in expected.items():
+        if data.get(key) != exp_val:
+            return False, f"mismatch_{key}"
+    return True, "ok"
+
+
 def main() -> None:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--kenlm-repo", type=Path, required=True)
     ap.add_argument("--ktools-dir", type=Path, required=True)
@@ -554,11 +626,15 @@ def main() -> None:
         raise RuntimeError(f"approved_new_words_133 条数异常: {len(approved_133)}")
 
     vocab_set = set(vocab_v2_path.read_text(encoding="utf-8").splitlines())
+    cur_vocab_sha = sha256_file(vocab_v2_path)
+    cur_lex2_sha = sha256_file(lex2_v2_path)
     if not args.no_unstick:
         if args.split_list is None or not args.split_list.is_file():
             raise FileNotFoundError("未提供有效的 --split-list（净化后拆词名单 TSV），如需跳过请显式传 --no-unstick")
+        cur_split_sha: str | None = sha256_file(args.split_list)
         split_table = load_split_table(args.split_list, args.unstick_phrase, args.unstick_rest, vocab_set=vocab_set)
     else:
+        cur_split_sha = None
         split_table = {}
 
     avail_ram_gb = round(get_available_ram_gb(), 2)
@@ -592,11 +668,20 @@ def main() -> None:
     t0 = time.time()
     work_v3.mkdir(parents=True, exist_ok=True)
     ext4 = args.ext4_work
-    reusing_ext4 = (
-        args.reuse_ext4
-        and (ext4 / "web_v3_invoc.seg").is_file()
-        and (ext4 / "chat_v3_invoc.seg").is_file()
-    )
+    if args.reuse_ext4:
+        reusing_ext4, reuse_reason = can_reuse_ext4_segments(
+            ext4,
+            unstick_enabled=not args.no_unstick,
+            split_list_sha256=cur_split_sha,
+            phrase_ratio=args.unstick_phrase,
+            rest_ratio=args.unstick_rest,
+            vocab_v2_sha256=cur_vocab_sha,
+            lex2_v2_sha256=cur_lex2_sha,
+        )
+        if not reusing_ext4:
+            print(f"[reuse_ext4 rejected] reason={reuse_reason} -> 清空 ext4 并从原始语料重跑分词与拆词", flush=True)
+    else:
+        reusing_ext4 = False
     if not reusing_ext4 and ext4.exists():
         shutil.rmtree(ext4)
     (ext4 / "tmp").mkdir(parents=True, exist_ok=True)
@@ -704,7 +789,7 @@ def main() -> None:
             print("  [unstick web_v3_invoc.seg]", json.dumps(web_unstick, ensure_ascii=False), flush=True)
             unstick_stats = {
                 "enabled": True,
-                "split_list_sha256": sha256_file(args.split_list),
+                "split_list_sha256": cur_split_sha,
                 "phrase_ratio": args.unstick_phrase,
                 "rest_ratio": args.unstick_rest,
                 "loaded_entries": len(split_table),
@@ -713,6 +798,15 @@ def main() -> None:
             }
         else:
             unstick_stats = {"enabled": False}
+        write_seg_ready_marker(
+            ext4,
+            unstick_enabled=not args.no_unstick,
+            split_list_sha256=cur_split_sha,
+            phrase_ratio=args.unstick_phrase,
+            rest_ratio=args.unstick_rest,
+            vocab_v2_sha256=cur_vocab_sha,
+            lex2_v2_sha256=cur_lex2_sha,
+        )
     del split_table
     del vocab_set
 

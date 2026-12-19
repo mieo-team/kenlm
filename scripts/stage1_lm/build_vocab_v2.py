@@ -132,7 +132,14 @@ def load_old_unigram_probs(lm_path: Path, extra_tool_dirs: list[Path] | None = N
     }
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--harmony-tools", type=Path, required=True)
     ap.add_argument("--harmony-libime-data", type=Path, required=True)

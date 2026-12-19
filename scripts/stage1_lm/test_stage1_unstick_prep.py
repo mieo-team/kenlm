@@ -67,6 +67,10 @@ class TestStage1UnstickPrep(unittest.TestCase):
             "小说\t小\t说\t1\t-3.918",
             "人才\t人\t才\t1\t-3.940",
             "但是\t但\t是\t1\t-4.232",
+            "于是\t于\t是\t1\t-4.673",
+            "你在\t你\t在\t1\t-4.603",
+            "晚安\t晚\t安\t2\t-5.327",
+            "大额存单\t大额\t存单\t1\t-5.891",
             "华为\t华\t为\t1\t-4.305",
             "机动车\t机\t动车\t2\t-4.620",
             "生日快乐\t生日\t快乐\t1\t-5.229",
@@ -97,7 +101,10 @@ class TestStage1UnstickPrep(unittest.TestCase):
             if ln and not ln.startswith("#")
         }
         # 负例必须被剔除
-        for w in ("等等", "看看", "谢谢", "狗狗", "对不起", "不好意思", "没关系", "生日", "账号", "优惠券", "小说", "人才", "但是", "华为", "机动车"):
+        for w in (
+            "等等", "看看", "谢谢", "狗狗", "对不起", "不好意思", "没关系", "生日", "账号",
+            "优惠券", "小说", "人才", "但是", "于是", "你在", "晚安", "大额存单", "华为", "机动车",
+        ):
             self.assertNotIn(w, cmap)
         # 规则 ② 修正且不误伤「这一领域」
         self.assertEqual(cmap["是一个"], ("是", "一个", "1"))
@@ -196,7 +203,7 @@ class TestStage1UnstickPrep(unittest.TestCase):
 
             proc = subprocess.run(
                 [
-                    sys.executable,
+                    sys.executable, "-X", "utf8",
                     str(SCRIPT_DIR / "train_route_v3.py"),
                     "--kenlm-repo", str(SCRIPT_DIR.parent.parent),
                     "--ktools-dir", str(ktools),
@@ -221,25 +228,76 @@ class TestStage1UnstickPrep(unittest.TestCase):
                 self.assertTrue(plan["planned_exports"][k_str]["lm"].endswith(f"rb_k{k_str}.lm"))
                 self.assertTrue(plan["planned_exports"][k_str]["arpa"].endswith(f"rb_k{k_str}.arpa"))
 
-            # 验证空闲内存门禁在极高阈值（99999 GiB）下能够可靠阻断重型训练启动
-            proc_gate = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT_DIR / "train_route_v3.py"),
-                    "--kenlm-repo", str(SCRIPT_DIR.parent.parent),
-                    "--ktools-dir", str(ktools),
-                    "--stage1-dir", str(s1),
-                    "--work-v2-dir", str(wv2),
-                    "--split-list", str(sp),
-                    "--min-free-ram-gb", "99999",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
+            # 验证空闲内存门禁在极高阈值（99999 GiB）及未设 PYTHONUTF8 的裸进程下也能按 UTF-8 输出报错而不触发 cp936 崩溃
+            bare_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+            for extra_py_flags in (["-X", "utf8"], []):
+                proc_gate = subprocess.run(
+                    [
+                        sys.executable,
+                        *extra_py_flags,
+                        str(SCRIPT_DIR / "train_route_v3.py"),
+                        "--kenlm-repo", str(SCRIPT_DIR.parent.parent),
+                        "--ktools-dir", str(ktools),
+                        "--stage1-dir", str(s1),
+                        "--work-v2-dir", str(wv2),
+                        "--split-list", str(sp),
+                        "--min-free-ram-gb", "99999",
+                    ],
+                    env=bare_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertNotEqual(proc_gate.returncode, 0)
+                self.assertIsNotNone(proc_gate.stderr)
+                self.assertIn("空闲物理内存门禁阻断", proc_gate.stderr)
+
+    def test_ext4_seg_ready_marker_idempotency_guard(self) -> None:
+        """核验 --reuse-ext4 对缺 .seg_ready.json 标记或拆词名单 SHA-256 变化的拒绝复用保护。"""
+        with tempfile.TemporaryDirectory() as td:
+            ext4 = Path(td)
+            (ext4 / "web_v3_invoc.seg").write_text("我 爱\n", encoding="utf-8", newline="\n")
+            (ext4 / "chat_v3_invoc.seg").write_text("你 好\n", encoding="utf-8", newline="\n")
+
+            common_kw = dict(
+                unstick_enabled=True,
+                split_list_sha256="sha_split_v1",
+                phrase_ratio=0.8,
+                rest_ratio=0.3,
+                vocab_v2_sha256="sha_vocab_v1",
+                lex2_v2_sha256="sha_lex2_v1",
             )
-            self.assertNotEqual(proc_gate.returncode, 0)
-            self.assertIn("空闲物理内存门禁阻断", proc_gate.stderr)
+            # 1) 仅有 .seg 文件但缺少 .seg_ready.json（模拟拆词中途中断）-> 必须拒绝复用
+            ok, reason = trv3.can_reuse_ext4_segments(ext4, **common_kw)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "missing_seg_ready_marker")
+
+            # 2) 写入完整就绪标记 -> 允许复用
+            trv3.write_seg_ready_marker(ext4, **common_kw)
+            ok2, reason2 = trv3.can_reuse_ext4_segments(ext4, **common_kw)
+            self.assertTrue(ok2)
+            self.assertEqual(reason2, "ok")
+
+            # 3) 拆词名单 SHA-256 变更 -> 必须拒绝复用
+            ok3, reason3 = trv3.can_reuse_ext4_segments(
+                ext4, **{**common_kw, "split_list_sha256": "sha_split_v2"}
+            )
+            self.assertFalse(ok3)
+            self.assertEqual(reason3, "mismatch_split_list_sha256")
+
+            # 4) 拆词开关变更 -> 必须拒绝复用
+            ok4, reason4 = trv3.can_reuse_ext4_segments(
+                ext4, **{**common_kw, "unstick_enabled": False, "split_list_sha256": None}
+            )
+            self.assertFalse(ok4)
+            self.assertEqual(reason4, "mismatch_unstick_enabled")
+
+            # 5) 标记文件损坏 -> 必须拒绝复用
+            (ext4 / trv3.SEG_READY_FILENAME).write_text("{corrupt", encoding="utf-8")
+            ok5, reason5 = trv3.can_reuse_ext4_segments(ext4, **common_kw)
+            self.assertFalse(ok5)
+            self.assertEqual(reason5, "corrupt_seg_ready_marker")
 
     @unittest.skipUnless(
         os.environ.get("STAGE1_VERIFY_EXTERNAL_DIR") and os.environ.get("STAGE1_MISSING_523_TSV"),

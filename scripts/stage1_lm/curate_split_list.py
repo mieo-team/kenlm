@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 
 # 贪心切出的非词伪前缀（注：「这一/那一」在「这一领域/这一阶段」中本身是合法指示词，不在此列）
@@ -30,19 +31,19 @@ MANDATORY_PROTECTED_25 = frozenset({
     "大家", "小说", "人才", "商品", "主题",
 })
 
-# 前 3,000 行逐行人工审校 + 核心整词联想前词额外剔除集（按语用类别归档原因，零评测题特化）
+# 前 3,000 行逐行人工审校 + 核心整词联想前词/专名额外剔除集（按语用类别归档原因，零评测题特化）
 TOP3000_EXTRA_BY_REASON: dict[str, tuple[str, ...]] = {
-    "整词联想高频连词与礼貌问候词保护": (
-        "但是", "可是", "因此", "不过", "从而", "乃至", "反而",
-        "你好", "再见", "请问",
+    "整词联想高频连词与礼貌问候词及必检前词保护": (
+        "但是", "可是", "因此", "不过", "从而", "乃至", "反而", "于是",
+        "你在", "你好", "再见", "请问", "晚安",
     ),
     "前3000行品牌机构与地理专有名词保护": (
         "百度", "华为", "京东", "英超", "中共", "拼多多", "三星", "快手", "美的", "美联储",
         "成都", "山东", "四川", "天津", "河南", "海南", "澳门", "云南", "湖北", "湖南",
         "河北", "福建", "长江", "贵州", "山西", "三国", "江南", "内蒙古", "越南", "西藏",
     ),
-    "前3000行多字词边界错切或粘连成语及核心专名保护": (
-        "不锈钢", "至关重要", "物联网", "公众号", "元宇宙", "必不可少",
+    "多字词边界错切或粘连成语及核心专名保护": (
+        "不锈钢", "至关重要", "物联网", "公众号", "大额存单", "元宇宙", "必不可少",
         "称之为", "玻璃钢", "与众不同", "一对一", "机动车",
     ),
     "前3000行不可拆双字原子名词保护": (
@@ -244,7 +245,10 @@ def verify_curated_contracts(curated_lines: list[str]) -> None:
 
     must_absent = (
         set(MANDATORY_PROTECTED_25)
-        | {"等等", "看看", "谢谢", "狗狗", "常常", "人人", "说说", "试试", "但是", "华为", "机动车"}
+        | {
+            "等等", "看看", "谢谢", "狗狗", "常常", "人人", "说说", "试试",
+            "但是", "于是", "你在", "晚安", "大额存单", "公众号", "华为", "机动车",
+        }
     )
     leaked = sorted(w for w in must_absent if w in cmap)
     if leaked:
@@ -281,7 +285,14 @@ def verify_curated_contracts(curated_lines: list[str]) -> None:
             raise RuntimeError(f"真短语/真短搭配保留断言失败 {w}: 期望 {exp}, 实际 {cmap.get(w)}")
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw-split-list", type=Path, required=True, help="原始拆词名单.tsv 路径")
     ap.add_argument("--vocab-file", type=Path, required=True, help="受控词表 allowed_vocab_v2.txt 路径")

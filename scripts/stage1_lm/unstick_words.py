@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import sys
 import zlib
 from pathlib import Path
 
@@ -112,7 +113,14 @@ def unstick_segmented_file_verified(
     }
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser(description="确定性拆开分词文本中的粘词并校验零丢字 SHA-256")
     ap.add_argument("list", type=Path, help="净化后的拆词名单 TSV")
     ap.add_argument("src", type=Path, help="输入 .seg 文件")
