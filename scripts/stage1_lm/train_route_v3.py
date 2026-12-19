@@ -31,6 +31,8 @@ from unstick_words import load_split_table, unstick_segmented_file_verified  # n
 
 MAX_LM_BYTES = 40_623_879
 MIN_2GRAM_COUNT = 5_500_000
+MAX_Q8B8_PRECHECK_BYTES = 50 * 1024 * 1024
+P2_SEARCH_ORDER: tuple[int, ...] = (2, 3, 4, 5, 6)
 DEFAULT_K_LIST: tuple[int, ...] = (1, 4, 12)
 
 MUST_VERIFY_CORE_WORDS = (
@@ -147,6 +149,7 @@ def parse_k_list(raw: str) -> tuple[int, ...]:
 def build_pruning_grid_for_k(k: int) -> dict[int, list[int]]:
     """为指定过采样倍数 K 构建单调不降（p3 >= p2）的分层裁剪搜索网格。"""
     base_p3_by_p2: dict[int, tuple[int, ...]] = {
+        2: (4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 42, 50, 60, 75, 96),
         3: (6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 22, 26),
         4: (6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24),
         5: (6, 7, 8, 9, 10, 11, 12, 14, 18, 22),
@@ -575,6 +578,245 @@ def can_reuse_ext4_segments(
     return True, "ok"
 
 
+def scan_arpa_bos_scores(arpa_path: Path) -> dict[str, float]:
+    """从 ARPA \\2-grams: 段提取句首 <s> 后继代词 log10 概率（供未达标档位的 p2=3 诊断记录使用）。"""
+    bos_set = set(BOS_PROBE_TOKENS)
+    bos_scores: dict[str, float] = {}
+    section = 0
+    with arpa_path.open("r", encoding="utf-8") as f:
+        for raw_ln in f:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if ln == "\\2-grams:":
+                section = 2
+                continue
+            if ln.startswith("\\3-grams:") or ln == "\\end\\":
+                break
+            if section == 2:
+                parts = ln.split()
+                if len(parts) >= 3 and parts[1] == "<s>" and parts[2] in bos_set:
+                    bos_scores[parts[2]] = round(float(parts[0]), 4)
+    return bos_scores
+
+
+def should_cleanup_ext4(
+    *,
+    keep_ext4: bool,
+    expected_k_list: tuple[int, ...],
+    exported_candidates: dict[str, object],
+    unexported_diagnostics: dict[str, object],
+) -> bool:
+    """仅当未指定 --keep-ext4 且所有 K 档位均合格导出（零未达标诊断项）时才允许清理 ext4。"""
+    if keep_ext4 or unexported_diagnostics:
+        return False
+    return all(str(k) in exported_candidates for k in expected_k_list)
+
+
+def evaluate_prune_point_with_gates(
+    *,
+    k: int,
+    p2: int,
+    p3: int,
+    diagnostic_only: bool,
+    run_lmplz_cb,
+    compile_and_score_cb,
+    on_discard_arpa_cb,
+    on_qualified_fit_cb,
+    on_diagnostic_fit_cb,
+    on_nonfit_compiled_cb,
+) -> dict[str, object]:
+    """执行单个 (0, p2, p3) 裁剪点的 2-gram 下限、50 MiB q8b8 预估与 q8b4 体积门禁判定。"""
+    bp = ["0", str(p2), str(p3)]
+    est_q8b8, ng = run_lmplz_cb(bp)
+    c2_now = int(ng.get("2", 0))
+    tag = "rb_v3_diag" if diagnostic_only else "rb_v3"
+    if (not diagnostic_only) and (c2_now < MIN_2GRAM_COUNT):
+        rec_low: dict[str, object] = {
+            "K": k,
+            "prune": " ".join(bp),
+            "ngrams": ng,
+            "fits": False,
+            "reason": f"2grams {c2_now} < {MIN_2GRAM_COUNT}",
+        }
+        print(f"  [{tag} skip] K={k} prune={' '.join(bp)} 2grams={c2_now} < {MIN_2GRAM_COUNT}", flush=True)
+        on_discard_arpa_cb()
+        return rec_low
+    if est_q8b8 >= MAX_Q8B8_PRECHECK_BYTES:
+        rec_big: dict[str, object] = {
+            "K": k,
+            "prune": " ".join(bp),
+            "ngrams": ng,
+            "skipped_q8b8_trie_est": est_q8b8,
+            "fits": False,
+            "reason": "oversize_est",
+        }
+        if diagnostic_only:
+            rec_big["diagnostic_only"] = True
+        print(f"  [{tag} precheck_big] K={k} prune={' '.join(bp)} ngrams={ng} q8b8_est={est_q8b8}", flush=True)
+        on_discard_arpa_cb()
+        return rec_big
+
+    sz, ppl = compile_and_score_cb()
+    fits = (sz <= MAX_LM_BYTES) if diagnostic_only else ((sz <= MAX_LM_BYTES) and (c2_now >= MIN_2GRAM_COUNT))
+    rec: dict[str, object] = {
+        "K": k,
+        "prune": " ".join(bp),
+        "lm_bytes": sz,
+        "ngrams": ng,
+        "diagnostic_unsplit_tuning_ppl": ppl,
+        "fits": fits,
+    }
+    print(f"  [{tag}] K={k} prune={' '.join(bp)} bytes={sz} fits={fits} ngrams={ng}", flush=True)
+    if diagnostic_only:
+        rec["diagnostic_only"] = True
+        if fits:
+            extra_diag = on_diagnostic_fit_cb()
+            if extra_diag:
+                rec.update(extra_diag)
+        else:
+            on_nonfit_compiled_cb()
+        return rec
+
+    if fits:
+        on_qualified_fit_cb()
+    else:
+        on_nonfit_compiled_cb()
+    return rec
+
+
+def run_multi_k_search(
+    *,
+    k_list: tuple[int, ...],
+    prepare_k_cb,
+    eval_point_cb,
+    finalize_qualified_k_cb,
+    remove_stale_exports_cb,
+    cleanup_k_temp_cb,
+) -> tuple[list[dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    """对 K 列表执行分层二分搜索：达标档正常导出，未达标档采集 p2=3 诊断点且不中断后续 K。"""
+    rb_grid: list[dict[str, object]] = []
+    exported_candidates: dict[str, dict[str, object]] = {}
+    unexported_diagnostics: dict[str, dict[str, object]] = {}
+
+    min_p3_by_p2: dict[int, int] = {p2: p2 for p2 in P2_SEARCH_ORDER}
+    prev_k: int | None = None
+
+    def _collect_p2_3_diagnostic(k_val: int, cands_diag: list[int]) -> dict[str, object] | None:
+        if not cands_diag:
+            return None
+        diag_probe = cands_diag.index(k_val) if k_val in cands_diag else (len(cands_diag) // 2)
+        rd0 = eval_point_cb(k_val, 3, cands_diag[diag_probe], diagnostic_only=True)
+        rb_grid.append(rd0)
+        best_diag: dict[str, object] | None = None
+        if rd0["fits"]:
+            best_diag = rd0
+            lo_d, hi_d = 0, diag_probe - 1
+        else:
+            lo_d, hi_d = diag_probe + 1, len(cands_diag) - 1
+        while lo_d <= hi_d:
+            mid_d = (lo_d + hi_d) // 2
+            rdm = eval_point_cb(k_val, 3, cands_diag[mid_d], diagnostic_only=True)
+            rb_grid.append(rdm)
+            if rdm["fits"]:
+                best_diag = rdm
+                hi_d = mid_d - 1
+            else:
+                lo_d = mid_d + 1
+        return best_diag
+
+    for k in k_list:
+        if prev_k is not None and k < prev_k:
+            min_p3_by_p2 = {p2: p2 for p2 in P2_SEARCH_ORDER}
+        prev_k = k
+
+        prepare_k_cb(k)
+        try:
+            p2_too_few_2grams: set[int] = set()
+            best_k_meta: dict[str, object] | None = None
+            p3_grids_for_k = build_pruning_grid_for_k(k)
+            fail_reasons: list[str] = []
+
+            # 按 p2 从小到大（保留最多 2-gram）依次搜索；同一 K 内若某 p2 已不足 2-gram 下限则直接 break
+            for p2 in P2_SEARCH_ORDER:
+                if p2 in p2_too_few_2grams:
+                    break
+                cands = [x for x in p3_grids_for_k[p2] if x >= min_p3_by_p2.get(p2, p2)]
+                if not cands:
+                    continue
+
+                probe_i = len(cands) // 2
+                r0 = eval_point_cb(k, p2, cands[probe_i], diagnostic_only=False)
+                rb_grid.append(r0)
+                if str(r0.get("reason", "")).startswith("2grams"):
+                    p2_too_few_2grams.add(p2)
+                    fail_reasons.append(f"p2={p2}: {r0['reason']}")
+                    break
+
+                best_idx_p2 = None
+                if r0["fits"]:
+                    best_idx_p2 = probe_i
+                    best_k_meta = r0
+                    lo, hi = 0, probe_i - 1
+                else:
+                    lo, hi = probe_i + 1, len(cands) - 1
+
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    rm = eval_point_cb(k, p2, cands[mid], diagnostic_only=False)
+                    rb_grid.append(rm)
+                    if str(rm.get("reason", "")).startswith("2grams"):
+                        p2_too_few_2grams.add(p2)
+                        fail_reasons.append(f"p2={p2}: {rm['reason']}")
+                        break
+                    if rm["fits"]:
+                        best_idx_p2 = mid
+                        best_k_meta = rm
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+
+                if p2 in p2_too_few_2grams:
+                    break
+                if best_idx_p2 is not None:
+                    min_p3_by_p2[p2] = cands[best_idx_p2]
+                    break
+                fail_reasons.append(f"p2={p2}: min_bytes_at_p3={cands[-1]} exceeded {MAX_LM_BYTES} B")
+
+            if best_k_meta is not None:
+                try:
+                    exported_candidates[str(k)] = finalize_qualified_k_cb(k, best_k_meta)
+                except Exception as exc:
+                    remove_stale_exports_cb(k)
+                    print(f"=== [UNEXPORTED K={k}] 硬自检未通过: {exc} -> 采集 p2=3 诊断数据 ===", flush=True)
+                    diag_p2_3 = _collect_p2_3_diagnostic(k, p3_grids_for_k[3])
+                    unexported_diagnostics[str(k)] = {
+                        "K": k,
+                        "exported": False,
+                        "qualification_failure_reasons": [*fail_reasons, f"hard_self_check_failed: {exc}"],
+                        "failed_candidate_meta": best_k_meta,
+                        "p2_3_diagnostic_under_max_bytes": diag_p2_3,
+                    }
+            else:
+                remove_stale_exports_cb(k)
+                print(
+                    f"=== [UNEXPORTED K={k}] 未同时满足 bytes <= {MAX_LM_BYTES} 与 2-gram >= {MIN_2GRAM_COUNT} "
+                    f"-> 采集 p2=3 诊断点并继续后续 K ===",
+                    flush=True,
+                )
+                diag_p2_3 = _collect_p2_3_diagnostic(k, p3_grids_for_k[3])
+                unexported_diagnostics[str(k)] = {
+                    "K": k,
+                    "exported": False,
+                    "qualification_failure_reasons": fail_reasons,
+                    "p2_3_diagnostic_under_max_bytes": diag_p2_3,
+                }
+        finally:
+            cleanup_k_temp_cb(k)
+
+    return rb_grid, exported_candidates, unexported_diagnostics
+
+
 def main() -> None:
     _ensure_utf8_stdio()
     ap = argparse.ArgumentParser()
@@ -603,6 +845,7 @@ def main() -> None:
     ap.add_argument("--skip-ram-gate", action="store_true", help="显式跳过空闲物理内存门禁")
     ap.add_argument("--dry-run", action="store_true", help="仅校验词表、拆词表、裁剪网格与三档导出计划，不启动重型训练")
     ap.add_argument("--reuse-ext4", action="store_true", help="复用 ext4 工作区已分词与已拆词文本")
+    ap.add_argument("--keep-ext4", action="store_true", help="训练结束后保留 ext4 工作区（有未达标档位时亦强制保留）")
     args = ap.parse_args()
 
     k_list = parse_k_list(args.k_list)
@@ -642,8 +885,11 @@ def main() -> None:
         dry_plan = {
             "dry_run": True,
             "k_list": list(k_list),
+            "p2_search_order": list(P2_SEARCH_ORDER),
             "max_lm_bytes": MAX_LM_BYTES,
             "min_2gram_count": MIN_2GRAM_COUNT,
+            "max_q8b8_precheck_bytes": MAX_Q8B8_PRECHECK_BYTES,
+            "keep_ext4": args.keep_ext4,
             "unstick_enabled": not args.no_unstick,
             "unstick_phrase_ratio": args.unstick_phrase,
             "unstick_rest_ratio": args.unstick_rest,
@@ -810,32 +1056,22 @@ def main() -> None:
     del split_table
     del vocab_set
 
-    def compile_q8b4_and_score(arpa_p: Path, lm_p: Path) -> tuple[int, dict[str, int], dict[str, float], bool]:
-        ng = read_arpa_header_counts(arpa_p)
-        c2 = ng.get("2", 0)
-        if c2 < MIN_2GRAM_COUNT:
-            return 0, ng, {}, False
+    def compile_q8b4_raw(arpa_p: Path, lm_p: Path) -> tuple[int, dict[str, float]]:
         run_cmd([
             str(build_binary), "-T", str(ext4 / "lm_trie"), "-S", args.trie_sort_mem,
             "-a", "22", "-q", "8", "-b", "4", "trie", str(arpa_p), str(lm_p),
         ])
         sz = lm_p.stat().st_size
         ppl = query_perplexity(query, lm_p, tuning_ext4) if tuning_ext4.is_file() else {}
-        fits = (sz <= MAX_LM_BYTES) and (c2 >= MIN_2GRAM_COUNT)
-        return sz, ng, ppl, fits
+        return sz, ppl
 
     # =========================================================================
-    # K in {1, 4, 12} 三档分别训练、四项硬自检与全量导出（废除按未拆词 tuning 困惑度选唯一模型）
+    # K in {1, 4, 12} 三档分别训练、四项硬自检与导出（未达标档采集 p2=3 诊断且不中断后续 K）
     # =========================================================================
-    print(f"=== [v3 Step 2] 训练 K in {list(k_list)} 三档候选模型 (q8b4) 并全量导出 ===", flush=True)
+    print(f"=== [v3 Step 2] 训练 K in {list(k_list)} 三档候选模型 (q8b4) 并全量采集/导出 ===", flush=True)
     export_dir.mkdir(parents=True, exist_ok=True)
-    rb_grid: list[dict[str, object]] = []
-    exported_candidates: dict[str, dict[str, object]] = {}
 
-    p2_too_few_2grams: set[int] = set()
-    min_p3_by_p2: dict[int, int] = {3: 3, 4: 4, 5: 5, 6: 6}
-
-    for k in k_list:
+    def _prepare_k(k: int) -> None:
         comb_seg = ext4 / f"combined_v3_k{k}.seg"
         with open(comb_seg, "wb") as fout:
             with open(web_invoc_seg, "rb") as fw:
@@ -845,105 +1081,72 @@ def main() -> None:
                 fout.write(c_bytes)
             del c_bytes
 
+    def _cleanup_k_temp(k: int) -> None:
+        for fname in (
+            f"combined_v3_k{k}.seg",
+            f"rb_k{k}.tmp.arpa",
+            f"rb_k{k}.tmp.lm",
+            f"rb_k{k}.best.arpa",
+            f"rb_k{k}.best.lm",
+            f"rb_k{k}_voc.tmp",
+        ):
+            (ext4 / fname).unlink(missing_ok=True)
+
+    def _remove_stale_exports(k: int) -> None:
+        (export_dir / f"rb_k{k}.lm").unlink(missing_ok=True)
+        (export_dir / f"rb_k{k}.arpa").unlink(missing_ok=True)
+
+    def _eval_point(k: int, p2: int, p3_val: int, *, diagnostic_only: bool = False) -> dict[str, object]:
+        comb_seg = ext4 / f"combined_v3_k{k}.seg"
         cur_arpa = ext4 / f"rb_k{k}.tmp.arpa"
         cur_lm = ext4 / f"rb_k{k}.tmp.lm"
         best_k_arpa = ext4 / f"rb_k{k}.best.arpa"
         best_k_lm = ext4 / f"rb_k{k}.best.lm"
-        best_k_meta: dict[str, object] | None = None
 
-        p3_grids_for_k = build_pruning_grid_for_k(k)
+        def _run_lmplz(bp: list[str]) -> tuple[int, dict[str, int]]:
+            log_out = run_cmd([
+                str(lmplz), "-o", "3", "-S", args.lmplz_sort_mem, "-T", str(ext4 / "tmp"),
+                "--vocab_estimate", "360000", "--discount_fallback", "--skip_symbols",
+                "--limit_vocab_file", str(vocab_ext4), "--prune", *bp,
+                "--text", str(comb_seg), "--arpa", str(cur_arpa),
+            ], capture=True)
+            return parse_trie_est_bytes_q8b8(log_out), read_arpa_header_counts(cur_arpa)
 
-        # 按 p2 从小到大（保留最多 2-gram）依次搜索；若当前 p2 超体积上限则将裁剪门槛上调一格直至满足 <= 40,623,879 B
-        for p2 in (3, 4, 5, 6):
-            if p2 in p2_too_few_2grams:
-                continue
-            cands = [x for x in p3_grids_for_k[p2] if x >= min_p3_by_p2.get(p2, p2)]
-            if not cands:
-                continue
+        def _on_diag_fit() -> dict[str, object]:
+            bos = scan_arpa_bos_scores(cur_arpa)
+            cur_lm.unlink(missing_ok=True)
+            cur_arpa.unlink(missing_ok=True)
+            out_d: dict[str, object] = {"bos_pronoun_log10_probs": bos}
+            if "他" in bos and "它" in bos:
+                out_d["bos_ta_minus_it_log10"] = round(bos["他"] - bos["它"], 4)
+            return out_d
 
-            def eval_rb_point(p3_val: int) -> dict[str, object]:
-                bp = ["0", str(p2), str(p3_val)]
-                log_out = run_cmd([
-                    str(lmplz), "-o", "3", "-S", args.lmplz_sort_mem, "-T", str(ext4 / "tmp"),
-                    "--vocab_estimate", "360000", "--discount_fallback", "--skip_symbols",
-                    "--limit_vocab_file", str(vocab_ext4), "--prune", *bp,
-                    "--text", str(comb_seg), "--arpa", str(cur_arpa),
-                ], capture=True)
-                est_q8b8 = parse_trie_est_bytes_q8b8(log_out)
-                ng = read_arpa_header_counts(cur_arpa)
-                c2_now = ng.get("2", 0)
-                if c2_now < MIN_2GRAM_COUNT:
-                    rec_low = {
-                        "K": k, "prune": " ".join(bp), "ngrams": ng,
-                        "fits": False, "reason": f"2grams {c2_now} < {MIN_2GRAM_COUNT}",
-                    }
-                    rb_grid.append(rec_low)
-                    print(f"  [rb_v3 skip] K={k} prune={' '.join(bp)} 2grams={c2_now} < 5.5M", flush=True)
-                    cur_arpa.unlink(missing_ok=True)
-                    return rec_low
-                if est_q8b8 >= 45 * 1024 * 1024:
-                    rec_big = {
-                        "K": k, "prune": " ".join(bp), "ngrams": ng,
-                        "skipped_q8b8_trie_est": est_q8b8, "fits": False, "reason": "oversize_est",
-                    }
-                    rb_grid.append(rec_big)
-                    print(f"  [rb_v3 precheck_big] K={k} prune={' '.join(bp)} ngrams={ng} q8b8_est={est_q8b8}", flush=True)
-                    cur_arpa.unlink(missing_ok=True)
-                    return rec_big
+        def _on_qual_fit() -> None:
+            os.replace(cur_lm, best_k_lm)
+            os.replace(cur_arpa, best_k_arpa)
 
-                sz, ng, ppl, fits = compile_q8b4_and_score(cur_arpa, cur_lm)
-                rec = {"K": k, "prune": " ".join(bp), "lm_bytes": sz, "ngrams": ng, "diagnostic_unsplit_tuning_ppl": ppl, "fits": fits}
-                rb_grid.append(rec)
-                print(f"  [rb_v3] K={k} prune={' '.join(bp)} bytes={sz} fits={fits} ngrams={ng}", flush=True)
-                if not fits:
-                    cur_lm.unlink(missing_ok=True)
-                    cur_arpa.unlink(missing_ok=True)
-                return rec
+        def _on_nonfit() -> None:
+            cur_lm.unlink(missing_ok=True)
+            cur_arpa.unlink(missing_ok=True)
 
-            # 二分查找当前 p2 下满足 <= 40,623,879 B 的最小 p3（保留最多 3-gram，不以未拆词困惑度挑模型）
-            if min_p3_by_p2.get(p2, p2) > p2:
-                probe_i = cands.index(k) if k in cands else 0
-            else:
-                probe_i = cands.index(k) if (k >= 8 and k in cands) else (len(cands) // 2)
-            r0 = eval_rb_point(cands[probe_i])
-            if str(r0.get("reason", "")).startswith("2grams"):
-                p2_too_few_2grams.add(p2)
-                continue
+        return evaluate_prune_point_with_gates(
+            k=k,
+            p2=p2,
+            p3=p3_val,
+            diagnostic_only=diagnostic_only,
+            run_lmplz_cb=_run_lmplz,
+            compile_and_score_cb=lambda: compile_q8b4_raw(cur_arpa, cur_lm),
+            on_discard_arpa_cb=lambda: cur_arpa.unlink(missing_ok=True),
+            on_qualified_fit_cb=_on_qual_fit,
+            on_diagnostic_fit_cb=_on_diag_fit,
+            on_nonfit_compiled_cb=_on_nonfit,
+        )
 
-            best_idx_p2 = None
-            if r0["fits"]:
-                best_idx_p2 = probe_i
-                best_k_meta = r0
-                os.replace(cur_lm, best_k_lm)
-                os.replace(cur_arpa, best_k_arpa)
-                lo, hi = 0, probe_i - 1
-            else:
-                lo, hi = probe_i + 1, len(cands) - 1
-
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                rm = eval_rb_point(cands[mid])
-                if rm["fits"]:
-                    best_idx_p2 = mid
-                    best_k_meta = rm
-                    os.replace(cur_lm, best_k_lm)
-                    os.replace(cur_arpa, best_k_arpa)
-                    hi = mid - 1
-                else:
-                    lo = mid + 1
-
-            if best_idx_p2 is not None:
-                min_p3_by_p2[p2] = cands[best_idx_p2]
-                # 已锁定最小可行 p2 下的最紧 p3，无需再退化上调 p2
-                break
-
-        comb_seg.unlink(missing_ok=True)
-        cur_lm.unlink(missing_ok=True)
-        cur_arpa.unlink(missing_ok=True)
-
-        if best_k_meta is None or not best_k_lm.is_file() or not best_k_arpa.is_file():
-            raise RuntimeError(f"K={k} 未能在网格内找到满足 bytes <= {MAX_LM_BYTES} 且 2-gram >= {MIN_2GRAM_COUNT} 的模型")
-
+    def _finalize_qualified_k(k: int, best_k_meta: dict[str, object]) -> dict[str, object]:
+        best_k_arpa = ext4 / f"rb_k{k}.best.arpa"
+        best_k_lm = ext4 / f"rb_k{k}.best.lm"
+        if not best_k_lm.is_file() or not best_k_arpa.is_file():
+            raise RuntimeError(f"K={k} 缺少已选定的 best.lm / best.arpa 临时产物")
         audit_k = audit_v3_lm_and_arpa(
             f"rb_k{k}", extract_vocab_py, best_k_lm, best_k_arpa, approved_133, ext4 / f"rb_k{k}_voc.tmp"
         )
@@ -953,8 +1156,8 @@ def main() -> None:
         shutil.copy2(best_k_arpa, dst_arpa)
         best_k_lm.unlink(missing_ok=True)
         best_k_arpa.unlink(missing_ok=True)
-
-        exported_candidates[str(k)] = {
+        print(f"=== [EXPORTED K={k}] -> {dst_lm} ({dst_lm.stat().st_size} B) & {dst_arpa} ===", flush=True)
+        return {
             "K": k,
             "selected_prune": best_k_meta["prune"],
             "diagnostic_unsplit_tuning_ppl": best_k_meta.get("diagnostic_unsplit_tuning_ppl", {}),
@@ -970,21 +1173,40 @@ def main() -> None:
                 },
             },
         }
-        print(f"=== [EXPORTED K={k}] -> {dst_lm} ({dst_lm.stat().st_size} B) & {dst_arpa} ===", flush=True)
+
+    rb_grid, exported_candidates, unexported_diagnostics = run_multi_k_search(
+        k_list=k_list,
+        prepare_k_cb=_prepare_k,
+        eval_point_cb=_eval_point,
+        finalize_qualified_k_cb=_finalize_qualified_k,
+        remove_stale_exports_cb=_remove_stale_exports,
+        cleanup_k_temp_cb=_cleanup_k_temp,
+    )
+
+    try:
+        kenlm_commit = subprocess.check_output(
+            ["git", "-C", str(args.kenlm_repo), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip() or "1d79ab66aa64467b68460c09de64e0d22951b695"
+    except Exception:
+        kenlm_commit = "1d79ab66aa64467b68460c09de64e0d22951b695"
 
     manifest_k1412 = {
         "schema_version": "stage1_lm_v3_unstick_multi_k",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "elapsed_seconds": round(time.time() - t0, 1),
-        "kenlm_commit": "1d79ab66aa64467b68460c09de64e0d22951b695",
+        "kenlm_commit": kenlm_commit,
         "selection_policy": "export_all_k_for_harmony_step4_engine_eval (perplexity_auto_selection_abolished)",
         "k_list": list(k_list),
+        "p2_search_order": list(P2_SEARCH_ORDER),
         "max_lm_bytes_cap": MAX_LM_BYTES,
         "min_2gram_floor": MIN_2GRAM_COUNT,
+        "max_q8b8_precheck_bytes": MAX_Q8B8_PRECHECK_BYTES,
         "quantization": "build_binary -a 22 -q 8 -b 4 trie (q8b4, no -s)",
         "inputs": {
-            "allowed_vocab_v2_sha256": sha256_file(vocab_v2_path),
-            "lex2_v2_sha256": sha256_file(lex2_v2_path),
+            "allowed_vocab_v2_sha256": cur_vocab_sha,
+            "lex2_v2_sha256": cur_lex2_sha,
             "tuning_v2_seg_sha256": sha256_file(tuning_v2_path) if tuning_v2_path.is_file() else None,
         },
         "web_v3_corpus_hygiene": {
@@ -995,12 +1217,32 @@ def main() -> None:
         "unstick_post_segmentation": unstick_stats,
         "search_grid_trace": rb_grid,
         "exported_candidates": exported_candidates,
+        "unexported_diagnostics": unexported_diagnostics,
     }
 
     manifest_out = export_dir / "candidates_manifest_k1412.json"
     manifest_out.write_text(json.dumps(manifest_k1412, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
-    shutil.rmtree(ext4, ignore_errors=True)
+    if should_cleanup_ext4(
+        keep_ext4=args.keep_ext4,
+        expected_k_list=k_list,
+        exported_candidates=exported_candidates,
+        unexported_diagnostics=unexported_diagnostics,
+    ):
+        shutil.rmtree(ext4, ignore_errors=True)
+    else:
+        print(
+            f"[ext4 preserved] path={ext4} keep_ext4={args.keep_ext4} "
+            f"unexported={sorted(unexported_diagnostics.keys())}",
+            flush=True,
+        )
+
+    if unexported_diagnostics:
+        raise RuntimeError(
+            f"存在未同时满足硬门槛 (bytes <= {MAX_LM_BYTES}, 2-gram >= {MIN_2GRAM_COUNT}) 或硬自检失败的档位: "
+            f"{sorted(unexported_diagnostics.keys())}；已完整写入诊断清单 {manifest_out}"
+        )
+
     print(f"=== [v3 MULTI-K ALL DONE] exported K={list(k_list)} -> {export_dir} ===", flush=True)
 
 

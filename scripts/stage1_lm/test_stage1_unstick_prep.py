@@ -169,12 +169,17 @@ class TestStage1UnstickPrep(unittest.TestCase):
     def test_k1412_pruning_grid_and_dry_run_export_plan(self) -> None:
         """核验 K=(1,4,12) 默认配置、KenLM 非递减裁剪约束 (p3>=p2) 及干跑导出计划。"""
         self.assertEqual(trv3.DEFAULT_K_LIST, (1, 4, 12))
+        self.assertEqual(trv3.P2_SEARCH_ORDER, (2, 3, 4, 5, 6))
         self.assertEqual(trv3.parse_k_list("1,4,12"), (1, 4, 12))
         self.assertEqual(trv3.MAX_LM_BYTES, 40_623_879)
         self.assertEqual(trv3.MIN_2GRAM_COUNT, 5_500_000)
+        self.assertEqual(trv3.MAX_Q8B8_PRECHECK_BYTES, 50 * 1024 * 1024)
 
         for k in (1, 4, 12):
             grids = trv3.build_pruning_grid_for_k(k)
+            self.assertEqual(tuple(grids.keys()), (2, 3, 4, 5, 6))
+            self.assertIn(4, grids[2])
+            self.assertEqual(grids[2][-1], 96)
             for p2, p3_list in grids.items():
                 self.assertTrue(p3_list, f"K={k} p2={p2} 网格为空")
                 self.assertEqual(p3_list, sorted(set(p3_list)))
@@ -211,6 +216,7 @@ class TestStage1UnstickPrep(unittest.TestCase):
                     "--work-v2-dir", str(wv2),
                     "--split-list", str(sp),
                     "--export-dir", str(exp),
+                    "--keep-ext4",
                     "--dry-run",
                 ],
                 stdout=subprocess.PIPE,
@@ -222,6 +228,9 @@ class TestStage1UnstickPrep(unittest.TestCase):
             plan = json.loads(proc.stdout)
             self.assertTrue(plan["dry_run"])
             self.assertEqual(plan["k_list"], [1, 4, 12])
+            self.assertEqual(plan["p2_search_order"], [2, 3, 4, 5, 6])
+            self.assertEqual(plan["max_q8b8_precheck_bytes"], 50 * 1024 * 1024)
+            self.assertTrue(plan["keep_ext4"])
             self.assertEqual(plan["loaded_split_entries"], 2)
             self.assertEqual(set(plan["planned_exports"].keys()), {"1", "4", "12"})
             for k_str in ("1", "4", "12"):
@@ -298,6 +307,206 @@ class TestStage1UnstickPrep(unittest.TestCase):
             ok5, reason5 = trv3.can_reuse_ext4_segments(ext4, **common_kw)
             self.assertFalse(ok5)
             self.assertEqual(reason5, "corrupt_seg_ready_marker")
+
+    def test_q8b8_50mib_precheck_and_diagnostic_gates(self) -> None:
+        """核验 50 MiB q8b8 预估放宽（47 MiB 不再误拦、>=50 MiB 拦截）及诊断模式不作为合格导出。"""
+        compiled_calls = 0
+        qualified_promotions = 0
+        diag_promotions = 0
+
+        def _inc_qual() -> None:
+            nonlocal qualified_promotions
+            qualified_promotions += 1
+
+        def _inc_diag() -> dict[str, object]:
+            nonlocal diag_promotions
+            diag_promotions += 1
+            return {"bos_pronoun_log10_probs": {"我": -2.51, "他": -2.60, "她": -2.66, "它": -2.89}}
+
+        def _compile_ok() -> tuple[int, dict[str, float]]:
+            nonlocal compiled_calls
+            compiled_calls += 1
+            return 39_900_000, {"ppl_including_oov": 1280.0}
+
+        # 1) 47 MiB q8b8 预估（旧 45 MiB 会误杀，新 50 MiB 必须放行编译 q8b4 并合格命中）
+        r_47 = trv3.evaluate_prune_point_with_gates(
+            k=1,
+            p2=2,
+            p3=20,
+            diagnostic_only=False,
+            run_lmplz_cb=lambda _bp: (47 * 1024 * 1024, {"1": 310000, "2": 6_200_000, "3": 680000}),
+            compile_and_score_cb=_compile_ok,
+            on_discard_arpa_cb=lambda: None,
+            on_qualified_fit_cb=_inc_qual,
+            on_diagnostic_fit_cb=_inc_diag,
+            on_nonfit_compiled_cb=lambda: None,
+        )
+        self.assertTrue(r_47["fits"])
+        self.assertEqual(compiled_calls, 1)
+        self.assertEqual(qualified_promotions, 1)
+
+        # 2) >= 50 MiB q8b8 预估 -> 预检直接拦截，不调用 build_binary
+        r_50 = trv3.evaluate_prune_point_with_gates(
+            k=1,
+            p2=2,
+            p3=4,
+            diagnostic_only=False,
+            run_lmplz_cb=lambda _bp: (50 * 1024 * 1024, {"1": 310000, "2": 6_200_000, "3": 2_800_000}),
+            compile_and_score_cb=_compile_ok,
+            on_discard_arpa_cb=lambda: None,
+            on_qualified_fit_cb=_inc_qual,
+            on_diagnostic_fit_cb=_inc_diag,
+            on_nonfit_compiled_cb=lambda: None,
+        )
+        self.assertFalse(r_50["fits"])
+        self.assertEqual(r_50["reason"], "oversize_est")
+        self.assertEqual(compiled_calls, 1)
+
+        # 3) diagnostic_only=True 允许对 2-gram < 5.5M 的 p2=3 点编译体积与 BOS 诊断，但绝不触发 qualified_promotions
+        r_diag = trv3.evaluate_prune_point_with_gates(
+            k=4,
+            p2=3,
+            p3=12,
+            diagnostic_only=True,
+            run_lmplz_cb=lambda _bp: (43 * 1024 * 1024, {"1": 310000, "2": 5_420_000, "3": 1_100_000}),
+            compile_and_score_cb=_compile_ok,
+            on_discard_arpa_cb=lambda: None,
+            on_qualified_fit_cb=_inc_qual,
+            on_diagnostic_fit_cb=_inc_diag,
+            on_nonfit_compiled_cb=lambda: None,
+        )
+        self.assertTrue(r_diag["fits"])
+        self.assertTrue(r_diag["diagnostic_only"])
+        self.assertEqual(qualified_promotions, 1)
+        self.assertEqual(diag_promotions, 1)
+        self.assertIn("bos_pronoun_log10_probs", r_diag)
+
+    def test_multi_k_search_per_k_break_isolation_and_non_aborting_diagnostics(self) -> None:
+        """核验同一 K 内 2-gram 不足立即 break、跨升序 K 零污染及未达标档非中断采集 p2=3 诊断。"""
+        primary_p2_probed: dict[int, list[int]] = {1: [], 4: [], 12: []}
+        stale_removed: list[int] = []
+        cleaned_k: list[int] = []
+
+        def _sim_eval(k: int, p2: int, p3: int, *, diagnostic_only: bool = False) -> dict[str, object]:
+            if not diagnostic_only:
+                primary_p2_probed[k].append(p2)
+
+            def _sim_lmplz(_bp: list[str]) -> tuple[int, dict[str, int]]:
+                if k == 1:
+                    c2 = 6_200_000 if p2 == 2 else 4_705_262
+                elif k == 4:
+                    c2 = 6_880_000 if p2 == 2 else 5_420_000
+                else:
+                    c2 = 6_920_000 if p2 == 2 else (5_560_000 if p2 == 3 else 4_200_000)
+                c3 = max(100_000, 2_400_000 // max(1, p3 // 4))
+                return 46 * 1024 * 1024, {"1": 312_000, "2": c2, "3": c3}
+
+            def _sim_compile() -> tuple[int, dict[str, float]]:
+                if k == 1 and p2 == 2:
+                    sz = 40_100_000 if p3 >= 20 else 41_800_000
+                elif k in (4, 12) and p2 == 2:
+                    # 模拟 K=4/12 在 p2=2 下即使 p3=96 仍超 40,623,879 B
+                    sz = 40_950_000
+                elif p2 == 3:
+                    sz = 39_850_000 if p3 >= 12 else 42_000_000
+                else:
+                    sz = 38_000_000
+                return sz, {"ppl_including_oov": 1290.0}
+
+            return trv3.evaluate_prune_point_with_gates(
+                k=k,
+                p2=p2,
+                p3=p3,
+                diagnostic_only=diagnostic_only,
+                run_lmplz_cb=_sim_lmplz,
+                compile_and_score_cb=_sim_compile,
+                on_discard_arpa_cb=lambda: None,
+                on_qualified_fit_cb=lambda: None,
+                on_diagnostic_fit_cb=lambda: {"bos_pronoun_log10_probs": {"我": -2.5, "他": -2.6, "她": -2.7, "它": -2.9}},
+                on_nonfit_compiled_cb=lambda: None,
+            )
+
+        rb_grid, exported, unexported = trv3.run_multi_k_search(
+            k_list=(1, 4, 12),
+            prepare_k_cb=lambda _k: None,
+            eval_point_cb=_sim_eval,
+            finalize_qualified_k_cb=lambda k, meta: {"K": k, "selected_prune": meta["prune"]},
+            remove_stale_exports_cb=lambda k: stale_removed.append(k),
+            cleanup_k_temp_cb=lambda k: cleaned_k.append(k),
+        )
+
+        # 1) K=1 在 p2=2 合格导出，K=12 在 p2=3 合格导出（未被 K=4 的 p2=3 < 5.5M 跨档污染！）
+        self.assertEqual(set(exported.keys()), {"1", "12"})
+        self.assertEqual(exported["1"]["selected_prune"], "0 2 20")
+        self.assertEqual(exported["12"]["selected_prune"], "0 3 12")
+
+        # 2) K=4 在 p2=3 发现 2-gram < 5.5M 后立即 break，绝不浪费探索 p2=4, 5, 6
+        self.assertNotIn(4, primary_p2_probed[4])
+        self.assertNotIn(5, primary_p2_probed[4])
+        self.assertNotIn(6, primary_p2_probed[4])
+
+        # 3) K=4 不中断 K=12，且采集了 p2=3 下 bytes <= 40,623,879 B 的最紧诊断点 (0 3 12)，同时清理了过期导出
+        self.assertEqual(set(unexported.keys()), {"4"})
+        self.assertFalse(unexported["4"]["exported"])
+        diag_4 = unexported["4"]["p2_3_diagnostic_under_max_bytes"]
+        self.assertIsNotNone(diag_4)
+        self.assertEqual(diag_4["prune"], "0 3 12")
+        self.assertTrue(diag_4["fits"])
+        self.assertTrue(diag_4["diagnostic_only"])
+        self.assertEqual(stale_removed, [4])
+        self.assertEqual(cleaned_k, [1, 4, 12])
+        self.assertTrue(len(rb_grid) > 0)
+
+    def test_keep_ext4_and_unexported_cleanup_guard_and_arpa_bos_scan(self) -> None:
+        """核验 --keep-ext4 与存在未达标档位时严禁删除 ext4 的保护逻辑，以及 ARPA 句首代词扫描。"""
+        all_exp = {"1": {}, "4": {}, "12": {}}
+        # 1) 显式 --keep-ext4 -> 即使全导出也严禁删 ext4
+        self.assertFalse(
+            trv3.should_cleanup_ext4(
+                keep_ext4=True,
+                expected_k_list=(1, 4, 12),
+                exported_candidates=all_exp,
+                unexported_diagnostics={},
+            )
+        )
+        # 2) 存在任一未导出档位 -> 即使未传 --keep-ext4 也严禁删 ext4
+        self.assertFalse(
+            trv3.should_cleanup_ext4(
+                keep_ext4=False,
+                expected_k_list=(1, 4, 12),
+                exported_candidates={"1": {}, "12": {}},
+                unexported_diagnostics={"4": {"exported": False}},
+            )
+        )
+        # 3) 导出档位不全 -> 严禁删 ext4
+        self.assertFalse(
+            trv3.should_cleanup_ext4(
+                keep_ext4=False,
+                expected_k_list=(1, 4, 12),
+                exported_candidates={"1": {}},
+                unexported_diagnostics={},
+            )
+        )
+        # 4) 仅当 keep_ext4=False 且三档全合格导出、零诊断失败时允许清理
+        self.assertTrue(
+            trv3.should_cleanup_ext4(
+                keep_ext4=False,
+                expected_k_list=(1, 4, 12),
+                exported_candidates=all_exp,
+                unexported_diagnostics={},
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            arpa_p = Path(td) / "mini.arpa"
+            arpa_p.write_text(
+                "\\data\\\nngram 1=3\nngram 2=2\n\n\\1-grams:\n-1.0\t我\n\n"
+                "\\2-grams:\n-2.51234\t<s>\t我\n-2.61234\t<s>\t他\n-2.89123\t<s>\t它\n\n\\3-grams:\n-1.1\t<s>\t我\t们\n\\end\\\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            bos = trv3.scan_arpa_bos_scores(arpa_p)
+            self.assertEqual(bos, {"我": -2.5123, "他": -2.6123, "它": -2.8912})
 
     @unittest.skipUnless(
         os.environ.get("STAGE1_VERIFY_EXTERNAL_DIR") and os.environ.get("STAGE1_MISSING_523_TSV"),
