@@ -169,8 +169,9 @@ class TestStage1UnstickPrep(unittest.TestCase):
     def test_k1412_pruning_grid_and_dry_run_export_plan(self) -> None:
         """核验 K=(1,4,12) 默认配置、KenLM 非递减裁剪约束 (p3>=p2) 及干跑导出计划。"""
         self.assertEqual(trv3.DEFAULT_K_LIST, (1, 4, 12))
-        self.assertEqual(trv3.P2_SEARCH_ORDER, (2, 3, 4, 5, 6))
+        self.assertEqual(trv3.P2_SEARCH_ORDER, (3, 2, 4, 5, 6))
         self.assertEqual(trv3.parse_k_list("1,4,12"), (1, 4, 12))
+        self.assertEqual(trv3.parse_k_list("4,6,8"), (4, 6, 8))
         self.assertEqual(trv3.MAX_LM_BYTES, 40_623_879)
         self.assertEqual(trv3.MIN_2GRAM_COUNT, 5_500_000)
         self.assertEqual(trv3.MAX_Q8B8_PRECHECK_BYTES, 50 * 1024 * 1024)
@@ -228,9 +229,11 @@ class TestStage1UnstickPrep(unittest.TestCase):
             plan = json.loads(proc.stdout)
             self.assertTrue(plan["dry_run"])
             self.assertEqual(plan["k_list"], [1, 4, 12])
-            self.assertEqual(plan["p2_search_order"], [2, 3, 4, 5, 6])
+            self.assertEqual(plan["p2_search_order"], [3, 2, 4, 5, 6])
+            self.assertIsNone(plan["require_p2"])
             self.assertEqual(plan["max_q8b8_precheck_bytes"], 50 * 1024 * 1024)
             self.assertTrue(plan["keep_ext4"])
+            self.assertTrue(plan["planned_manifest"].endswith("candidates_manifest_k1412.json"))
             self.assertEqual(plan["loaded_split_entries"], 2)
             self.assertEqual(set(plan["planned_exports"].keys()), {"1", "4", "12"})
             for k_str in ("1", "4", "12"):
@@ -435,12 +438,19 @@ class TestStage1UnstickPrep(unittest.TestCase):
             cleanup_k_temp_cb=lambda k: cleaned_k.append(k),
         )
 
-        # 1) K=1 在 p2=2 合格导出，K=12 在 p2=3 合格导出（未被 K=4 的 p2=3 < 5.5M 跨档污染！）
+        # 1) P2_SEARCH_ORDER=(3,2,4,5,6) 下：
+        #    - K=1 先探 p2=3 (<5.5M) 后绝不误跳 p2=2，成功退回 p2=2 锁定 0 2 20；
+        #    - K=12 首探 p2=3 即合格锁定 0 3 12，全程无需探 p2=2（未被 K=4 的 p2=3 < 5.5M 跨档污染！）
         self.assertEqual(set(exported.keys()), {"1", "12"})
         self.assertEqual(exported["1"]["selected_prune"], "0 2 20")
         self.assertEqual(exported["12"]["selected_prune"], "0 3 12")
+        self.assertEqual(primary_p2_probed[1][0], 3)
+        self.assertIn(2, primary_p2_probed[1])
+        self.assertEqual(set(primary_p2_probed[12]), {3})
 
-        # 2) K=4 在 p2=3 发现 2-gram < 5.5M 后立即 break，绝不浪费探索 p2=4, 5, 6
+        # 2) K=4 首探 p2=3 (<5.5M) 后仍正常尝试更小的 p2=2，且因 p2'=4,5,6 >= 3 单调剪枝零浪费跳过
+        self.assertEqual(primary_p2_probed[4][0], 3)
+        self.assertIn(2, primary_p2_probed[4])
         self.assertNotIn(4, primary_p2_probed[4])
         self.assertNotIn(5, primary_p2_probed[4])
         self.assertNotIn(6, primary_p2_probed[4])
@@ -507,6 +517,172 @@ class TestStage1UnstickPrep(unittest.TestCase):
             )
             bos = trv3.scan_arpa_bos_scores(arpa_p)
             self.assertEqual(bos, {"我": -2.5123, "他": -2.6123, "它": -2.8912})
+
+    def test_require_p2_3_early_stop_k468_ascending_and_ext4_ratio_isolation(self) -> None:
+        """核验 --require-p2 3 首探不足立即早停（零滑落 p2=2）、K=(4,6,8) 升序搜索与拆词比例隔离。"""
+        # 1) --require-p2 3 下 K=4 首探 p2=3 实测 2-gram < 5.5M -> 仅 1 次探测即刻早停，绝不滑落 p2=2 也不跑 K=6,8
+        early_calls: list[tuple[int, int, int]] = []
+        early_stale: list[int] = []
+        early_cleaned: list[int] = []
+
+        def _eval_low_k4(k: int, p2: int, p3: int, *, diagnostic_only: bool = False) -> dict[str, object]:
+            early_calls.append((k, p2, p3))
+            c2 = 5_460_000 if p2 == 3 else 6_750_000
+            return trv3.evaluate_prune_point_with_gates(
+                k=k,
+                p2=p2,
+                p3=p3,
+                diagnostic_only=diagnostic_only,
+                run_lmplz_cb=lambda _bp: (42 * 1024 * 1024, {"1": 300_000, "2": c2, "3": 1_150_000}),
+                compile_and_score_cb=lambda: (39_800_000, {}),
+                on_discard_arpa_cb=lambda: None,
+                on_qualified_fit_cb=lambda: None,
+                on_diagnostic_fit_cb=lambda: {},
+                on_nonfit_compiled_cb=lambda: None,
+            )
+
+        with self.assertRaises(trv3.RequireP2EarlyStopError) as ctx:
+            trv3.run_multi_k_search(
+                k_list=(4, 6, 8),
+                prepare_k_cb=lambda _k: None,
+                eval_point_cb=_eval_low_k4,
+                finalize_qualified_k_cb=lambda k, meta: {"K": k, "selected_prune": meta["prune"]},
+                remove_stale_exports_cb=lambda k: early_stale.append(k),
+                cleanup_k_temp_cb=lambda k: early_cleaned.append(k),
+                require_p2=3,
+            )
+        self.assertEqual(len(early_calls), 1)
+        self.assertEqual(early_calls[0][0], 4)
+        self.assertEqual(early_calls[0][1], 3)
+        self.assertEqual(ctx.exception.k, 4)
+        self.assertEqual(ctx.exception.require_p2, 3)
+        self.assertEqual(ctx.exception.detail["failure_type"], "2gram_below_floor_at_required_p2")
+        self.assertEqual(early_stale, [4])
+        self.assertEqual(early_cleaned, [4])
+
+        # 2) --require-p2 3 + --k-list 4,6,8 全达标路径：验证全程仅探 p2=3 且 min_p3_by_p2 跨升序 K 单调递进
+        probed_468: dict[int, list[tuple[int, int]]] = {4: [], 6: [], 8: []}
+        min_fit_p3_by_k = {4: 8, 6: 11, 8: 13}
+
+        def _eval_ok_468(k: int, p2: int, p3: int, *, diagnostic_only: bool = False) -> dict[str, object]:
+            probed_468[k].append((p2, p3))
+            return trv3.evaluate_prune_point_with_gates(
+                k=k,
+                p2=p2,
+                p3=p3,
+                diagnostic_only=diagnostic_only,
+                run_lmplz_cb=lambda _bp: (43 * 1024 * 1024, {"1": 300_000, "2": 5_680_000, "3": 1_120_000}),
+                compile_and_score_cb=lambda: (
+                    (39_950_000 if p3 >= min_fit_p3_by_k[k] else 41_900_000),
+                    {"ppl_including_oov": 1520.0},
+                ),
+                on_discard_arpa_cb=lambda: None,
+                on_qualified_fit_cb=lambda: None,
+                on_diagnostic_fit_cb=lambda: {},
+                on_nonfit_compiled_cb=lambda: None,
+            )
+
+        _, exp_468, unexp_468 = trv3.run_multi_k_search(
+            k_list=(4, 6, 8),
+            prepare_k_cb=lambda _k: None,
+            eval_point_cb=_eval_ok_468,
+            finalize_qualified_k_cb=lambda k, meta: {"K": k, "selected_prune": meta["prune"]},
+            remove_stale_exports_cb=lambda _k: None,
+            cleanup_k_temp_cb=lambda _k: None,
+            require_p2=3,
+        )
+        self.assertEqual(unexp_468, {})
+        self.assertEqual(exp_468["4"]["selected_prune"], "0 3 8")
+        self.assertEqual(exp_468["6"]["selected_prune"], "0 3 11")
+        self.assertEqual(exp_468["8"]["selected_prune"], "0 3 13")
+        for k_val, calls in probed_468.items():
+            self.assertTrue(all(p2 == 3 for p2, _ in calls), f"K={k_val} 出现了非 p2=3 探测: {calls}")
+        self.assertTrue(all(p3 >= 8 for _, p3 in probed_468[6]))
+        self.assertTrue(all(p3 >= 11 for _, p3 in probed_468[8]))
+
+        # 3) CLI --dry-run 核验 --k-list 4,6,8 --require-p2 3 --ext4-dir 与拆词比例 0.35/0.12 隔离保护
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            s1, wv2, exp, ktools, ext4_r1 = (
+                td_p / "stage1",
+                td_p / "wv2",
+                td_p / "exp_468",
+                td_p / "ktools",
+                td_p / "ext4_r1",
+            )
+            for d in (s1, wv2, ktools, ext4_r1):
+                d.mkdir(parents=True, exist_ok=True)
+            vocab_words = ["是", "一个", "生日", "快乐", "生日快乐", "吃", "饭", "吃饭"] + [f"词{i}" for i in range(133)]
+            (wv2 / "allowed_vocab_v2.txt").write_text("\n".join(vocab_words) + "\n", encoding="utf-8", newline="\n")
+            (wv2 / "lex2_v2.tsv").write_text(
+                "\n".join(f"{w}\t8.500000" for w in vocab_words) + "\n", encoding="utf-8", newline="\n"
+            )
+            (wv2 / "approved_new_words_133.txt").write_text(
+                "\n".join(f"词{i}" for i in range(133)) + "\n", encoding="utf-8", newline="\n"
+            )
+            sp = td_p / "split_curated.tsv"
+            sp.write_text("生日快乐\t生日\t快乐\t1\n吃饭\t吃\t饭\t2\n", encoding="utf-8", newline="\n")
+
+            proc_468 = subprocess.run(
+                [
+                    sys.executable, "-X", "utf8",
+                    str(SCRIPT_DIR / "train_route_v3.py"),
+                    "--kenlm-repo", str(SCRIPT_DIR.parent.parent),
+                    "--ktools-dir", str(ktools),
+                    "--stage1-dir", str(s1),
+                    "--work-v2-dir", str(wv2),
+                    "--split-list", str(sp),
+                    "--unstick-phrase", "0.35",
+                    "--unstick-rest", "0.12",
+                    "--k-list", "4,6,8",
+                    "--require-p2", "3",
+                    "--ext4-dir", str(td_p / "ext4_r2_035_012"),
+                    "--export-dir", str(exp),
+                    "--keep-ext4",
+                    "--dry-run",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+                text=True,
+                encoding="utf-8",
+            )
+            plan_468 = json.loads(proc_468.stdout)
+            self.assertEqual(plan_468["k_list"], [4, 6, 8])
+            self.assertEqual(plan_468["p2_search_order"], [3, 2, 4, 5, 6])
+            self.assertEqual(plan_468["require_p2"], 3)
+            self.assertEqual(plan_468["unstick_phrase_ratio"], 0.35)
+            self.assertEqual(plan_468["unstick_rest_ratio"], 0.12)
+            self.assertTrue(plan_468["ext4_work"].endswith("ext4_r2_035_012"))
+            self.assertEqual(set(plan_468["planned_exports"].keys()), {"4", "6", "8"})
+            for k_str in ("4", "6", "8"):
+                self.assertTrue(plan_468["planned_exports"][k_str]["lm"].endswith(f"rb_k{k_str}.lm"))
+                self.assertTrue(plan_468["planned_exports"][k_str]["arpa"].endswith(f"rb_k{k_str}.arpa"))
+            self.assertTrue(plan_468["planned_manifest"].endswith("candidates_manifest_k4_6_8.json"))
+
+            # 验证旧 0.8/0.3 ext4 即使误传 --reuse-ext4 也必被 0.35/0.12 比例校验拦截
+            (ext4_r1 / "web_v3_invoc.seg").write_text("我 爱\n", encoding="utf-8", newline="\n")
+            (ext4_r1 / "chat_v3_invoc.seg").write_text("你 好\n", encoding="utf-8", newline="\n")
+            trv3.write_seg_ready_marker(
+                ext4_r1,
+                unstick_enabled=True,
+                split_list_sha256="sha_s",
+                phrase_ratio=0.8,
+                rest_ratio=0.3,
+                vocab_v2_sha256="sha_v",
+                lex2_v2_sha256="sha_l",
+            )
+            ok_reuse, reason_reuse = trv3.can_reuse_ext4_segments(
+                ext4_r1,
+                unstick_enabled=True,
+                split_list_sha256="sha_s",
+                phrase_ratio=0.35,
+                rest_ratio=0.12,
+                vocab_v2_sha256="sha_v",
+                lex2_v2_sha256="sha_l",
+            )
+            self.assertFalse(ok_reuse)
+            self.assertEqual(reason_reuse, "mismatch_phrase_ratio")
 
     @unittest.skipUnless(
         os.environ.get("STAGE1_VERIFY_EXTERNAL_DIR") and os.environ.get("STAGE1_MISSING_523_TSV"),

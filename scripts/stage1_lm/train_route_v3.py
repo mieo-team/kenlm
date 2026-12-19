@@ -32,7 +32,7 @@ from unstick_words import load_split_table, unstick_segmented_file_verified  # n
 MAX_LM_BYTES = 40_623_879
 MIN_2GRAM_COUNT = 5_500_000
 MAX_Q8B8_PRECHECK_BYTES = 50 * 1024 * 1024
-P2_SEARCH_ORDER: tuple[int, ...] = (2, 3, 4, 5, 6)
+P2_SEARCH_ORDER: tuple[int, ...] = (3, 2, 4, 5, 6)
 DEFAULT_K_LIST: tuple[int, ...] = (1, 4, 12)
 
 MUST_VERIFY_CORE_WORDS = (
@@ -150,7 +150,7 @@ def build_pruning_grid_for_k(k: int) -> dict[int, list[int]]:
     """为指定过采样倍数 K 构建单调不降（p3 >= p2）的分层裁剪搜索网格。"""
     base_p3_by_p2: dict[int, tuple[int, ...]] = {
         2: (4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 42, 50, 60, 75, 96),
-        3: (6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 22, 26),
+        3: (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 26, 32),
         4: (6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24),
         5: (6, 7, 8, 9, 10, 11, 12, 14, 18, 22),
         6: (7, 8, 10, 12, 16, 20),
@@ -199,6 +199,18 @@ def build_export_plan(export_dir: Path, k_list: tuple[int, ...]) -> dict[int, di
         }
         for k in k_list
     }
+
+
+def build_manifest_filename(k_list: tuple[int, ...]) -> str:
+    if k_list == (1, 4, 12):
+        return "candidates_manifest_k1412.json"
+    return f"candidates_manifest_k{'_'.join(str(k) for k in k_list)}.json"
+
+
+def build_default_export_subdir_name(k_list: tuple[int, ...]) -> str:
+    if k_list == (1, 4, 12):
+        return "candidates_k1412"
+    return f"candidates_k{'_'.join(str(k) for k in k_list)}"
 
 
 def run_cmd(cmd: list[str], *, capture: bool = False, stdout_path: Path | None = None) -> str:
@@ -685,6 +697,29 @@ def evaluate_prune_point_with_gates(
     return rec
 
 
+class RequireP2EarlyStopError(RuntimeError):
+    """当显式指定 --require-p2 时，任一 K 未能在该 p2 档位达标即触发的早停异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        k: int,
+        require_p2: int,
+        detail: dict[str, object],
+        rb_grid: list[dict[str, object]],
+        exported_candidates: dict[str, dict[str, object]],
+        unexported_diagnostics: dict[str, dict[str, object]],
+    ) -> None:
+        super().__init__(message)
+        self.k = k
+        self.require_p2 = require_p2
+        self.detail = detail
+        self.rb_grid = rb_grid
+        self.exported_candidates = exported_candidates
+        self.unexported_diagnostics = unexported_diagnostics
+
+
 def run_multi_k_search(
     *,
     k_list: tuple[int, ...],
@@ -693,8 +728,13 @@ def run_multi_k_search(
     finalize_qualified_k_cb,
     remove_stale_exports_cb,
     cleanup_k_temp_cb,
+    require_p2: int | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
-    """对 K 列表执行分层二分搜索：达标档正常导出，未达标档采集 p2=3 诊断点且不中断后续 K。"""
+    """对 K 列表按 P2_SEARCH_ORDER 执行分层二分搜索；支持 --require-p2 早停及非单调 p2 序单调剪枝。"""
+    if require_p2 is not None and require_p2 not in P2_SEARCH_ORDER:
+        raise ValueError(f"非法 --require-p2={require_p2}，必须属于 {P2_SEARCH_ORDER}")
+
+    active_p2_order: tuple[int, ...] = (require_p2,) if require_p2 is not None else P2_SEARCH_ORDER
     rb_grid: list[dict[str, object]] = []
     exported_candidates: dict[str, dict[str, object]] = {}
     unexported_diagnostics: dict[str, dict[str, object]] = {}
@@ -725,6 +765,27 @@ def run_multi_k_search(
                 lo_d = mid_d + 1
         return best_diag
 
+    def _raise_require_p2_early_stop(k_val: int, req_p2: int, failure_type: str, probe_rec: dict[str, object], msg: str) -> None:
+        remove_stale_exports_cb(k_val)
+        early_detail: dict[str, object] = {
+            "K": k_val,
+            "exported": False,
+            "early_stopped_by_require_p2": req_p2,
+            "failure_type": failure_type,
+            "observed_probe": probe_rec,
+        }
+        unexported_diagnostics[str(k_val)] = early_detail
+        print(f"=== {msg} ===", flush=True)
+        raise RequireP2EarlyStopError(
+            msg,
+            k=k_val,
+            require_p2=req_p2,
+            detail=early_detail,
+            rb_grid=rb_grid,
+            exported_candidates=exported_candidates,
+            unexported_diagnostics=unexported_diagnostics,
+        )
+
     for k in k_list:
         if prev_k is not None and k < prev_k:
             min_p3_by_p2 = {p2: p2 for p2 in P2_SEARCH_ORDER}
@@ -732,15 +793,15 @@ def run_multi_k_search(
 
         prepare_k_cb(k)
         try:
-            p2_too_few_2grams: set[int] = set()
+            # 2-gram 条数随 p2 增大单调不增：一旦某 p2 不足 5.5M，仅跳过 p2' >= p2（绝不误跳过更小的 p2=2！）
+            min_failed_p2_for_2grams: int | None = None
             best_k_meta: dict[str, object] | None = None
             p3_grids_for_k = build_pruning_grid_for_k(k)
             fail_reasons: list[str] = []
 
-            # 按 p2 从小到大（保留最多 2-gram）依次搜索；同一 K 内若某 p2 已不足 2-gram 下限则直接 break
-            for p2 in P2_SEARCH_ORDER:
-                if p2 in p2_too_few_2grams:
-                    break
+            for p2 in active_p2_order:
+                if min_failed_p2_for_2grams is not None and p2 >= min_failed_p2_for_2grams:
+                    continue
                 cands = [x for x in p3_grids_for_k[p2] if x >= min_p3_by_p2.get(p2, p2)]
                 if not cands:
                     continue
@@ -749,9 +810,20 @@ def run_multi_k_search(
                 r0 = eval_point_cb(k, p2, cands[probe_i], diagnostic_only=False)
                 rb_grid.append(r0)
                 if str(r0.get("reason", "")).startswith("2grams"):
-                    p2_too_few_2grams.add(p2)
+                    min_failed_p2_for_2grams = (
+                        p2 if min_failed_p2_for_2grams is None else min(min_failed_p2_for_2grams, p2)
+                    )
                     fail_reasons.append(f"p2={p2}: {r0['reason']}")
-                    break
+                    if require_p2 is not None:
+                        _raise_require_p2_early_stop(
+                            k,
+                            require_p2,
+                            "2gram_below_floor_at_required_p2",
+                            r0,
+                            f"[EARLY-STOP --require-p2={require_p2}] K={k} 在 p2={p2} 首探点 ({r0.get('prune')}) "
+                            f"实测 {r0.get('reason')}，立即早停（严禁滑落 p2=2 挤压 3-gram）",
+                        )
+                    continue
 
                 best_idx_p2 = None
                 if r0["fits"]:
@@ -761,13 +833,28 @@ def run_multi_k_search(
                 else:
                     lo, hi = probe_i + 1, len(cands) - 1
 
+                p2_hit_low_2g = False
+                last_probe_rec = r0
                 while lo <= hi:
                     mid = (lo + hi) // 2
                     rm = eval_point_cb(k, p2, cands[mid], diagnostic_only=False)
                     rb_grid.append(rm)
+                    last_probe_rec = rm
                     if str(rm.get("reason", "")).startswith("2grams"):
-                        p2_too_few_2grams.add(p2)
+                        min_failed_p2_for_2grams = (
+                            p2 if min_failed_p2_for_2grams is None else min(min_failed_p2_for_2grams, p2)
+                        )
                         fail_reasons.append(f"p2={p2}: {rm['reason']}")
+                        p2_hit_low_2g = True
+                        if require_p2 is not None:
+                            _raise_require_p2_early_stop(
+                                k,
+                                require_p2,
+                                "2gram_below_floor_at_required_p2",
+                                rm,
+                                f"[EARLY-STOP --require-p2={require_p2}] K={k} 在 p2={p2} 探点 ({rm.get('prune')}) "
+                                f"实测 {rm.get('reason')}，立即早停（严禁滑落 p2=2 挤压 3-gram）",
+                            )
                         break
                     if rm["fits"]:
                         best_idx_p2 = mid
@@ -776,12 +863,21 @@ def run_multi_k_search(
                     else:
                         lo = mid + 1
 
-                if p2 in p2_too_few_2grams:
-                    break
+                if p2_hit_low_2g:
+                    continue
                 if best_idx_p2 is not None:
                     min_p3_by_p2[p2] = cands[best_idx_p2]
                     break
                 fail_reasons.append(f"p2={p2}: min_bytes_at_p3={cands[-1]} exceeded {MAX_LM_BYTES} B")
+                if require_p2 is not None:
+                    _raise_require_p2_early_stop(
+                        k,
+                        require_p2,
+                        "exceeded_max_bytes_at_required_p2",
+                        last_probe_rec,
+                        f"[EARLY-STOP --require-p2={require_p2}] K={k} 在 p2={p2} 最大 p3={cands[-1]} "
+                        f"仍超出体积上限 {MAX_LM_BYTES} B，立即早停",
+                    )
 
             if best_k_meta is not None:
                 try:
@@ -834,8 +930,21 @@ def main() -> None:
     ap.add_argument("--unstick-phrase", type=float, default=0.8, help="第 1 档短语拆开比例，默认 0.8")
     ap.add_argument("--unstick-rest", type=float, default=0.3, help="第 2 档短搭配拆开比例，默认 0.3")
     ap.add_argument("--k-list", type=str, default="1,4,12", help="对话语料倍数列表，默认 1,4,12")
-    ap.add_argument("--export-dir", type=Path, default=None, help="三档候选 (rb_k{K}.lm, rb_k{K}.arpa) 仓外导出目录")
-    ap.add_argument("--ext4-work", type=Path, default=Path("/var/tmp/stage1_v3_work"))
+    ap.add_argument(
+        "--require-p2",
+        type=int,
+        default=None,
+        help="强制锁定特定 p2 档位（如 --require-p2 3）：若任一 K 在该 p2 下 2-gram 不足或超体积上限则立即早停，禁止滑落其他 p2",
+    )
+    ap.add_argument("--export-dir", type=Path, default=None, help="多档候选 (rb_k{K}.lm, rb_k{K}.arpa) 仓外导出目录")
+    ap.add_argument(
+        "--ext4-work",
+        "--ext4-dir",
+        dest="ext4_work",
+        type=Path,
+        default=Path("/var/tmp/stage1_v3_work"),
+        help="WSL2 ext4 分词拆词与训练工作区目录（不同拆词比例请使用独立目录以免覆盖）",
+    )
     ap.add_argument("--bin-dir", type=Path, default=Path("/var/tmp/stage1_kenlm_build/bin"))
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--lmplz-sort-mem", type=str, default="3000M")
@@ -843,16 +952,20 @@ def main() -> None:
     ap.add_argument("--formal-keep-pct", type=int, default=68)
     ap.add_argument("--min-free-ram-gb", type=float, default=6.0, help="启动训练前最小可用空闲物理内存门禁（GiB）")
     ap.add_argument("--skip-ram-gate", action="store_true", help="显式跳过空闲物理内存门禁")
-    ap.add_argument("--dry-run", action="store_true", help="仅校验词表、拆词表、裁剪网格与三档导出计划，不启动重型训练")
+    ap.add_argument("--dry-run", action="store_true", help="仅校验词表、拆词表、裁剪网格与导出计划，不启动重型训练")
     ap.add_argument("--reuse-ext4", action="store_true", help="复用 ext4 工作区已分词与已拆词文本")
-    ap.add_argument("--keep-ext4", action="store_true", help="训练结束后保留 ext4 工作区（有未达标档位时亦强制保留）")
+    ap.add_argument("--keep-ext4", action="store_true", help="训练结束后保留 ext4 工作区（有未达标或早停档位时亦强制保留）")
     args = ap.parse_args()
+
+    if args.require_p2 is not None and args.require_p2 not in P2_SEARCH_ORDER:
+        raise ValueError(f"非法 --require-p2={args.require_p2}，必须属于 {P2_SEARCH_ORDER}")
 
     k_list = parse_k_list(args.k_list)
     work_v1 = args.stage1_dir / "work"
     work_v2 = args.work_v2_dir or (args.stage1_dir / "work_v2")
     work_v3 = args.stage1_dir / "work_v3"
-    export_dir = args.export_dir or (args.stage1_dir / "candidates_k1412")
+    export_dir = args.export_dir or (args.stage1_dir / build_default_export_subdir_name(k_list))
+    manifest_filename = build_manifest_filename(k_list)
 
     vocab_v2_path = work_v2 / "allowed_vocab_v2.txt"
     lex2_v2_path = work_v2 / "lex2_v2.tsv"
@@ -886,6 +999,8 @@ def main() -> None:
             "dry_run": True,
             "k_list": list(k_list),
             "p2_search_order": list(P2_SEARCH_ORDER),
+            "require_p2": args.require_p2,
+            "ext4_work": str(args.ext4_work),
             "max_lm_bytes": MAX_LM_BYTES,
             "min_2gram_count": MIN_2GRAM_COUNT,
             "max_q8b8_precheck_bytes": MAX_Q8B8_PRECHECK_BYTES,
@@ -901,6 +1016,7 @@ def main() -> None:
             "ram_gate_would_pass": avail_ram_gb >= args.min_free_ram_gb,
             "pruning_grids": {str(k): build_pruning_grid_for_k(k) for k in k_list},
             "planned_exports": {str(k): v for k, v in build_export_plan(export_dir, k_list).items()},
+            "planned_manifest": str(export_dir / manifest_filename),
         }
         print(json.dumps(dry_plan, ensure_ascii=False, indent=2), flush=True)
         return
@@ -1174,14 +1290,22 @@ def main() -> None:
             },
         }
 
-    rb_grid, exported_candidates, unexported_diagnostics = run_multi_k_search(
-        k_list=k_list,
-        prepare_k_cb=_prepare_k,
-        eval_point_cb=_eval_point,
-        finalize_qualified_k_cb=_finalize_qualified_k,
-        remove_stale_exports_cb=_remove_stale_exports,
-        cleanup_k_temp_cb=_cleanup_k_temp,
-    )
+    early_stop_err: RequireP2EarlyStopError | None = None
+    try:
+        rb_grid, exported_candidates, unexported_diagnostics = run_multi_k_search(
+            k_list=k_list,
+            prepare_k_cb=_prepare_k,
+            eval_point_cb=_eval_point,
+            finalize_qualified_k_cb=_finalize_qualified_k,
+            remove_stale_exports_cb=_remove_stale_exports,
+            cleanup_k_temp_cb=_cleanup_k_temp,
+            require_p2=args.require_p2,
+        )
+    except RequireP2EarlyStopError as exc:
+        early_stop_err = exc
+        rb_grid = exc.rb_grid
+        exported_candidates = exc.exported_candidates
+        unexported_diagnostics = exc.unexported_diagnostics
 
     try:
         kenlm_commit = subprocess.check_output(
@@ -1192,7 +1316,7 @@ def main() -> None:
     except Exception:
         kenlm_commit = "1d79ab66aa64467b68460c09de64e0d22951b695"
 
-    manifest_k1412 = {
+    manifest_payload: dict[str, object] = {
         "schema_version": "stage1_lm_v3_unstick_multi_k",
         "generated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "elapsed_seconds": round(time.time() - t0, 1),
@@ -1200,6 +1324,7 @@ def main() -> None:
         "selection_policy": "export_all_k_for_harmony_step4_engine_eval (perplexity_auto_selection_abolished)",
         "k_list": list(k_list),
         "p2_search_order": list(P2_SEARCH_ORDER),
+        "require_p2": args.require_p2,
         "max_lm_bytes_cap": MAX_LM_BYTES,
         "min_2gram_floor": MIN_2GRAM_COUNT,
         "max_q8b8_precheck_bytes": MAX_Q8B8_PRECHECK_BYTES,
@@ -1219,11 +1344,13 @@ def main() -> None:
         "exported_candidates": exported_candidates,
         "unexported_diagnostics": unexported_diagnostics,
     }
+    if early_stop_err is not None:
+        manifest_payload["early_stopped_require_p2"] = early_stop_err.detail
 
-    manifest_out = export_dir / "candidates_manifest_k1412.json"
-    manifest_out.write_text(json.dumps(manifest_k1412, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    manifest_out = export_dir / manifest_filename
+    manifest_out.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
-    if should_cleanup_ext4(
+    if early_stop_err is None and should_cleanup_ext4(
         keep_ext4=args.keep_ext4,
         expected_k_list=k_list,
         exported_candidates=exported_candidates,
@@ -1233,9 +1360,12 @@ def main() -> None:
     else:
         print(
             f"[ext4 preserved] path={ext4} keep_ext4={args.keep_ext4} "
-            f"unexported={sorted(unexported_diagnostics.keys())}",
+            f"early_stop={early_stop_err is not None} unexported={sorted(unexported_diagnostics.keys())}",
             flush=True,
         )
+
+    if early_stop_err is not None:
+        raise early_stop_err
 
     if unexported_diagnostics:
         raise RuntimeError(
