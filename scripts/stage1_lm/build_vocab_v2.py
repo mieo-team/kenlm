@@ -12,8 +12,16 @@ import hashlib
 import json
 import math
 import re
+import struct
 import sys
 from pathlib import Path
+
+EXCLUDED_LEGACY_VARIANTS = frozenset({
+    # 异体/旧写法（11 词）
+    "做为", "好象", "什麽", "帐户", "帐号", "部份", "座落", "机率", "图象", "显着", "作好",
+    # 网页站点噪音后缀（5 词）
+    "小说网", "文学城", "文学网", "网讯", "报讯",
+})
 
 PROTECTED_WORDS = frozenset({
     "不好意思", "生日快乐", "新年快乐", "大额存单", "公众号", "我想想",
@@ -84,7 +92,54 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def load_old_unigram_probs(lm_path: Path, extra_tool_dirs: list[Path] | None = None) -> dict[str, float]:
+    """优先复用鸿蒙 tools/kenlm_bos_reader.py 读取现网二进制 zh_CN.lm 的 unigram log10 概率。"""
+    for d in (extra_tool_dirs or []):
+        if d and d.is_dir() and str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    try:
+        from kenlm_bos_reader import KenLMBosReader  # type: ignore
+
+        reader = KenLMBosReader(lm_path)
+        return {w: float(reader.unigram_probs[wid]) for w, wid in reader.vocab.items()}
+    except ImportError:
+        pass
+
+    # 与 KenLMBosReader.__init__ 完全一致的只读头部与一元表解析（兼容尚未合入 kenlm_bos_reader.py 的主检出 tools 目录）
+    data = lm_path.read_bytes()
+    order, _mult, mtype, has_vocab, _ = struct.unpack_from("<B3xfI?3xI", data, 88)
+    if order != 3 or mtype != 5 or not has_vocab:
+        raise ValueError(f"Unexpected KenLM header: order={order}, mtype={mtype}, has_vocab={has_vocab}")
+    n1, _n2, _n3 = struct.unpack_from("<3Q", data, 108)
+    vocab_off = 136
+    quant = (vocab_off + 8 + 8 * n1 + 7) // 8 * 8
+    pbits, bbits = data[quant + 1], data[quant + 2]
+    size = 1 << pbits
+    qsize = 8 + (size + (1 << bbits)) * 4 + size * 4
+    uni_off = quant + qsize
+    unigram_probs = [
+        float(struct.unpack_from("<f", data, uni_off + wid * 16)[0])
+        for wid in range(n1 + 1)
+    ]
+    at = data.rfind(b"<unk>\x00")
+    if at < 0:
+        raise ValueError(f"Could not find <unk> marker in KenLM binary: {lm_path}")
+    words = data[at:].split(b"\x00")[: n1 + 1]
+    return {
+        w.decode("utf-8", "replace"): unigram_probs[i]
+        for i, w in enumerate(words)
+        if w
+    }
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> None:
+    _ensure_utf8_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("--harmony-tools", type=Path, required=True)
     ap.add_argument("--harmony-libime-data", type=Path, required=True)
@@ -94,6 +149,10 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--jichu-sc-min-weight", type=int, default=150)
     ap.add_argument("--subtlex-sc-min-count", type=int, default=8)
+    ap.add_argument("--old-lm-min-log10", type=float, default=-5.6)
+    ap.add_argument("--shipped-lm", type=Path, default=None, help="现网旧版 zh_CN.lm 路径（默认 <harmony-libime-data>/zh_CN.lm）")
+    ap.add_argument("--bos-reader-dir", type=Path, default=None, help="可选：含 kenlm_bos_reader.py 的目录")
+    ap.add_argument("--base-lex2", type=Path, default=None, help="可选：基于既有 lex2_v2.tsv 增量补齐新增恢复词并输出 lex2_v2.tsv")
     ap.add_argument("--token-penalty", type=float, default=2.0)
     args = ap.parse_args()
 
@@ -128,12 +187,11 @@ def main() -> None:
     core_pool = w_lex | w_spk | w_cuo | set(approved_new)
     harmony_only = w_har - core_pool
 
-    # 读取现网 zh_CN.lm 词表
-    lm_raw = (args.harmony_libime_data / "zh_CN.lm").read_bytes()
-    v_start = lm_raw.find(b"<unk>\0")
-    if v_start < 0:
-        raise RuntimeError("现网 zh_CN.lm 未找到词表区")
-    shipped_lm_vocab = {x.decode("utf-8") for x in lm_raw[v_start:].split(b"\0") if x}
+    # 读取现网旧版 zh_CN.lm 词表与 unigram log10 概率（复用 KenLMBosReader）
+    shipped_lm_path = args.shipped_lm or (args.harmony_libime_data / "zh_CN.lm")
+    tool_dirs = [args.harmony_tools] + ([args.bos_reader_dir] if args.bos_reader_dir else [])
+    old_unigram = load_old_unigram_probs(shipped_lm_path, tool_dirs)
+    shipped_lm_vocab = set(old_unigram)
 
     # 读取真实口语与现代词频源
     subtlex, sub_tot = scl.load_subtlex_wf(args.spoken_sources / "SUBTLEX-CH-WF.zip")
@@ -146,18 +204,28 @@ def main() -> None:
         if w and c:
             old_priors[w] = int(c)
 
-    # 严筛 sc.dict 补充池：BMP 基本汉字 \u4e00..\u9fff、字长 1..4、在现网 LM 词表内、排除医药专词尾池、严格由 SUBTLEX-CH / jichu / zi 支撑
+    # 严筛 sc.dict 补充池：BMP 基本汉字 \u4e00..\u9fff、字长 1..4、在现网 LM 词表内；
+    # 除 SUBTLEX-CH / jichu / zi 支撑外，补回现网旧版 LM 中 old_unigram >= -5.6 的常见地名/人名（剔除 16 个旧异体/站点噪音词）
     bmp_re = re.compile(r"^[\u4e00-\u9fff]{1,4}$")
-    sc_extra = {
+    sc_modern_backed = {
         w for w in (w_sc - core_pool - harmony_only)
         if bmp_re.match(w)
         and w in shipped_lm_vocab
+        and w not in EXCLUDED_LEGACY_VARIANTS
         and (
             (w in subtlex and subtlex[w][0] >= args.subtlex_sc_min_count)
             or jichu.get(w, 0) >= args.jichu_sc_min_weight
             or (len(w) == 1 and zi.get(w, 0) >= 10)
         )
     }
+    sc_legacy_common_rescued = {
+        w for w in (w_sc - core_pool)
+        if bmp_re.match(w)
+        and w in shipped_lm_vocab
+        and (old_unigram.get(w, -99.0) >= args.old_lm_min_log10 and w not in EXCLUDED_LEGACY_VARIANTS)
+    }
+    sc_extra = sc_modern_backed | sc_legacy_common_rescued
+    newly_rescued_by_old_lm = sorted(sc_legacy_common_rescued - sc_modern_backed)
 
     protected_all = set(PROTECTED_WORDS) | set(approved_new)
     raw_union = core_pool | sc_extra
@@ -165,6 +233,7 @@ def main() -> None:
     vocab_v2 = sorted(
         w for w in raw_union
         if w not in removed_glue
+        and w not in EXCLUDED_LEGACY_VARIANTS
         and w not in ("<s>", "</s>", "<unk>")
         and not any(ch.isspace() for ch in w)
     )
@@ -198,7 +267,8 @@ def main() -> None:
             c_ji = float(jichu.get(w, 0))
             c_sub = float(subtlex[w][0]) * scale_sub * 1.5 if w in subtlex else 0.0
             c_old = float(old_priors.get(w, 1)) * scale_old * 0.25
-            cnt = int(max(1.0, c_ji, c_sub, c_old))
+            c_lm = (10.0 ** old_unigram[w]) * sum_jichu * 0.50 if w in sc_legacy_common_rescued else 0.0
+            cnt = int(max(1.0, c_ji, c_sub, c_old, c_lm))
         pseudo_counts[w] = cnt
 
     # 对所有核心双字口语词（zc_spoken_lexicon 非黑名单词 + 核心必检双字词）施加 Pass-1 Viterbi 不被单字切碎的数学保底：
@@ -282,6 +352,27 @@ def main() -> None:
             costs1[w] = c
             f.write(f"{w}\t{c:.6f}\n")
 
+    patched_lex2_sha256 = None
+    patched_lex2_added = 0
+    if args.base_lex2 is not None and args.base_lex2.is_file():
+        base_costs: dict[str, float] = {}
+        for ln in args.base_lex2.read_text(encoding="utf-8").splitlines():
+            w, _, cv = ln.partition("\t")
+            if w and cv:
+                base_costs[w] = float(cv)
+        lex2_out = args.out_dir / "lex2_v2.tsv"
+        ln10 = math.log(10.0)
+        with lex2_out.open("w", encoding="utf-8", newline="\n") as f2:
+            for w in vocab_v2:
+                if w in base_costs:
+                    c2_val = base_costs[w]
+                else:
+                    patched_lex2_added += 1
+                    lm_cost = -old_unigram[w] * ln10 if w in old_unigram else costs1[w]
+                    c2_val = min(costs1[w], lm_cost)
+                f2.write(f"{w}\t{c2_val:.6f}\n")
+        patched_lex2_sha256 = sha256_file(lex2_out)
+
     # 数学自检：核验 MUST_VERIFY_CORE_WORDS 与 133 条准入新词在 Pass-1 Viterbi 下严格胜过任意真子串切分！
     viterbi_checks: dict[str, dict[str, float]] = {}
     for w in list(MUST_VERIFY_CORE_WORDS) + sorted(approved_new):
@@ -294,14 +385,22 @@ def main() -> None:
             raise RuntimeError(f"Pass-1 Viterbi 任意子词切分保活校验失败 {w}: whole={whole:.4f} >= split={split_c:.4f}")
 
     report = {
+        "shipped_lm_path_name": shipped_lm_path.name,
+        "shipped_lm_bytes": shipped_lm_path.stat().st_size,
+        "shipped_lm_sha256": sha256_file(shipped_lm_path),
         "core_pool_size": len(core_pool),
         "harmony_only_excluded": len(harmony_only),
         "sc_extra_kept": len(sc_extra),
+        "sc_newly_rescued_by_old_lm_count": len(newly_rescued_by_old_lm),
+        "excluded_legacy_variants_count": len(EXCLUDED_LEGACY_VARIANTS),
+        "excluded_legacy_variants": sorted(EXCLUDED_LEGACY_VARIANTS),
         "transparent_glue_removed_count": len(removed_glue),
         "transparent_glue_removed_words": removed_glue,
         "allowed_vocab_v2_count": len(vocab_v2),
         "allowed_vocab_v2_sha256": sha256_file(vocab_out),
         "lex1_v2_sha256": sha256_file(lex1_out),
+        "lex2_v2_sha256": patched_lex2_sha256,
+        "lex2_v2_patched_added_count": patched_lex2_added,
         "approved_new_words_count": len(approved_new),
         "boosted_2char_spoken_in_lex1": boosted_2char,
         "boosted_new_subsplit_in_lex1": boosted_new_subsplit,
